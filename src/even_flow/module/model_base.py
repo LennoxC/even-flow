@@ -6,10 +6,12 @@ from even_flow.module.activation.ActivationLayer import ActivationLayer
 from even_flow.module.activation.ChannelwiseActivation import ChannelwiseActivation
 from even_flow.module.conv.ResNetLayer import ResNetLayer
 from even_flow.module.patch_attention.PatchAttentionBlock import PatchAttentionLayer
+from even_flow.module.util import Reshape3D
 from even_flow.config import UpsampleConvLayerConfig
-from even_flow.config import DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig
+from even_flow.config import DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig
 from even_flow.config import DiTLayerConfig
 from even_flow.module.dit.DiTLayer import DiTLayer
+from dataclasses import replace
 
 class ModelBase(torch.nn.Module):
     """
@@ -65,6 +67,9 @@ class ModelBase(torch.nn.Module):
             activation = self.config.activation
         else:
             activation = "ReLU"  # default activation if not specified
+
+        if hasattr(self, "config") and hasattr(self.config, "n_timesteps") and self.config.n_timesteps is not None:
+            n_timesteps = self.config.n_timesteps
 
         # norm
         #if isinstance(layer_config, ResNetLayerConfig) and layer_config.norm is not None:
@@ -156,6 +161,14 @@ class ModelBase(torch.nn.Module):
                 **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'channels', 'num_heads', 'patch_size', 'norm', 'dropout', 'emit_skip', 'receives_skip']}
             )
 
+        if isinstance(layer_config, Reshape3DConfig):
+            if layer_config.n_timesteps is not None:
+                return Reshape3D(downsample=layer_config.downsample, n_timesteps=layer_config.n_timesteps)
+            elif n_timesteps is not None:
+                return Reshape3D(downsample=layer_config.downsample, n_timesteps=n_timesteps)
+            else:
+                raise ValueError("Reshape3DConfig requires n_timesteps to be specified either in the layer config or in the model config.")
+
         raise ValueError(f"Unknown layer config type: {layer_config}")
         return None
 
@@ -233,6 +246,8 @@ class UModelBase(ModelBase):
             return layer_config.convert_to_decoder_layer()
         elif isinstance(layer_config, ResNetLayerConfig):
             return layer_config.convert_to_decoder_layer()
+        elif isinstance(layer_config, Reshape3DConfig):
+            return replace(layer_config, downsample=not layer_config.downsample)
 
         else:
             # skip other layer types (e.g., ActivationLayerConfig) as they don't need to be converted
