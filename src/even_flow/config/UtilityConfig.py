@@ -25,7 +25,7 @@ class DepthToSpaceConfig:
 
 @dataclass(kw_only=True)
 class FrameWiseConfig:
+    """
+    The layer within will be applied to each frame of a 5D tensor.
+    """
     layer: Any                       # a config for a 2D layer, e.g. PatchAttentionLayerConfig(dim=2, ...)
-    receives_skip: bool = False      # defaults so any runner code that reads these attributes still works
-    emit_skip: bool = False
-    no_skip: bool = False

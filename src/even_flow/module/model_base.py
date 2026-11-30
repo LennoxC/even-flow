@@ -176,7 +176,7 @@ class ModelBase(torch.nn.Module):
 
         if isinstance(layer_config, FrameWiseConfig):
             inner_layer = self._build_layer(layer_config.layer)
-            return FrameWise(inner_layer, receives_skip=layer_config.receives_skip, emit_skip=layer_config.emit_skip, no_skip=layer_config.no_skip)
+            return FrameWise(inner_layer)
 
         raise ValueError(f"Unknown layer config type: {layer_config}")
         return None

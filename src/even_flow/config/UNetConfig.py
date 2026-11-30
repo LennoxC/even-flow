@@ -27,6 +27,8 @@ class UNetConfig:
 
     norm: str = "group"
     activation: str = "GELU" # activation function
+    use_checkpoint: bool = False
+    checkpoint_group_size: int = 4
 
     static_channels: int = 0
 

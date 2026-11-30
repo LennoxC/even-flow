@@ -60,7 +60,7 @@ class PatchAttentionLayer(torch.nn.Module):
 
     def _norm(self, norm, channels, dim):
         if norm == "group":
-            return torch.nn.GroupNorm(min(32, channels), channels)
+            return torch.nn.GroupNorm(min(512, channels), channels)
         if norm == "batch":
             return getattr(torch.nn, f"BatchNorm{dim}d")(channels)
         else:

@@ -2,6 +2,7 @@ import even_flow
 from even_flow.module.time_encoding.TimeEmbedding import TimeEmbedding, TimeInjection
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from abc import ABC, abstractmethod
 from even_flow.config import TimeEncoderConfig, UNetConfig, ConvolutionalVariationalAutoencoderConfig, ResNetLayerConfig
 from even_flow.module.conv.ConvLayer import UpsampleConvLayer, DownsampleConvLayer, ConvLayer
@@ -40,6 +41,8 @@ class UNetBase(UModelBase):
     def __init__(self, config: UNetConfig):
         super().__init__()
         self.config = config
+        self.use_checkpoint = bool(getattr(config, "use_checkpoint", False)) # opt-in; can also be flipped after construction: model.use_checkpoint = True
+        self.checkpoint_group_size = int(getattr(config, "checkpoint_group_size", 4))
         self.encoder = self._build_encoder()
         self.decoder = self._build_decoder()
 
@@ -56,6 +59,45 @@ class UNetBase(UModelBase):
     def decode(self, z):
         return self.decoder(z)
 
+    def _make_segments(self, layers):
+        """Split layers into runs of at most `checkpoint_group_size`, with these boundaries:
+        - a layer with receives_skip starts a new segment (the skip is concatenated by the runner, outside);
+        - a layer with emit_skip ends its segment (its output is stored as a skip / gets StaticInject)."""
+        segments, current = [], []
+        for i, layer in enumerate(layers):
+            if current and (getattr(layer, "receives_skip", False)
+                            or len(current) >= self.checkpoint_group_size):
+                segments.append(current)
+                current = []
+            current.append((i, layer))
+            if getattr(layer, "emit_skip", False):
+                segments.append(current)
+                current = []
+        if current:
+            segments.append(current)
+        return segments
+
+    def _run_segment(self, segment, x, emb, is_decoder):
+        for i, layer in segment:
+            if is_decoder:
+                x = self._inject_time(x, emb, i)
+            x = self._apply_layer(layer, x, emb)
+        return x
+
+    def _maybe_checkpoint(self, segment, x, emb, is_decoder, allow=True):
+        if allow and self.use_checkpoint and torch.is_grad_enabled():
+            return checkpoint(self._run_segment, segment, x, emb, is_decoder, use_reentrant=False)
+        return self._run_segment(segment, x, emb, is_decoder)
+
+    @staticmethod
+    def _match_skip(x, skip):
+        # static skips are 4D (B, C, H, W); broadcast over time when x is 5D (B, C, T, H, W)
+        if skip.dim() == 4 and x.dim() == 5:
+            skip = skip.unsqueeze(2).expand(-1, -1, x.shape[2], -1, -1)
+        if skip.shape[0] != x.shape[0] and skip.shape[0] == 1:
+            skip = skip.expand(x.shape[0], *skip.shape[1:])
+        return skip
+
     def _apply_layer(self, layer, x, emb):
         if getattr(layer, "takes_time_emb", False):
             return layer(x, emb)
@@ -64,22 +106,23 @@ class UNetBase(UModelBase):
     def _run_encoder(self, x, emb=None, static=None):
         skips = []
         injections = getattr(self, "static_injections", None)
-        for i, layer in enumerate(self.encoder):
-            x = self._apply_layer(layer, x, emb)
-            if hasattr(layer, 'emit_skip') and layer.emit_skip:
-                # inject fixed fields BEFORE the skip is stored, so both the skip and the
-                # continuing path carry them.
+        for segment in self._make_segments(self.encoder):
+            x = self._maybe_checkpoint(segment, x, emb, is_decoder=False)
+            i, last = segment[-1]
+            if getattr(last, "emit_skip", False):
                 if static is not None and injections is not None and str(i) in injections:
                     x = injections[str(i)](x, static)
                 skips.append(x)
         return x, skips
 
     def _run_decoder(self, x, skips, emb=None):
-        for i, layer in enumerate(self.decoder):
-            if getattr(layer, "receives_skip", False):
-                x = torch.cat((x, skips.pop()), dim=1)
-            x = self._inject_time(x, emb, i)
-            x = self._apply_layer(layer, x, emb)
+        segments = self._make_segments(self.decoder)
+        for n, segment in enumerate(segments):
+            first = segment[0][1]
+            if getattr(first, "receives_skip", False):
+                x = torch.cat((x, self._match_skip(x, skips.pop())), dim=1)
+            # don't checkpoint the last segment (the output head): it's cheap to keep and often runs in fp32
+            x = self._maybe_checkpoint(segment, x, emb, is_decoder=True, allow=(n < len(segments) - 1))
         return x
 
     def encode(self, x):
