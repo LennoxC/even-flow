@@ -7,3 +7,17 @@ class Reshape3DConfig:
     """
     downsample: bool = True  # If True, go from 3d to 2d. If False, go from 2d to 3d.
     n_timesteps: int = None  # the number of time steps to reshape the tensor into. Can be None if n_timesteps is specified in the model config.
+
+@dataclass(kw_only=True)
+class SpaceToDepthConfig:
+    """
+    Configuration for a space-to-depth module. This converts a 4D tensor [B, C, H, W] to a 4D tensor [B, C*(factor**2), H/factor, W/factor] by rearranging blocks of spatial data into the channel dimension.
+    """
+    factor: int = 2  # the factor by which to downsample the spatial dimensions and increase the channel dimension. Must be >= 1.
+
+@dataclass(kw_only=True)
+class DepthToSpaceConfig:
+    """
+    Configuration for a depth-to-space module. This converts a 4D tensor [B, C*(factor**2), H, W] to a 4D tensor [B, C, H*factor, W*factor] by rearranging blocks of channel data into the spatial dimensions.
+    """
+    factor: int = 2  # the factor by which to upsample the spatial dimensions and decrease the channel dimension. Must be >= 1.
