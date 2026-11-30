@@ -44,9 +44,19 @@ class ConvBase(torch.nn.Module):
             total = max(ki - si, 0)
             left = total // 2
             pads.append((left, total - left))
-        self.padding = tuple(p[0] for p in pads)  # used by the transposed path
-        # F.pad wants the LAST axis first: (W_l, W_r, H_l, H_r, D_l, D_r)
+
         self.pad_tuple = tuple(x for p in reversed(pads) for x in p)
+
+        def _to_tuple_str(v, dim):
+            """str -> (v,)*dim; sequence -> tuple, validated against dim."""
+            if isinstance(v, (tuple, list)):
+                if len(v) != dim:
+                    raise ValueError(f"Expected {dim} values, got {tuple(v)}")
+                return tuple(str(x) for x in v)
+            return (str(v),) * dim
+
+        self.pads = tuple(pads)                                   # [(l, r), ...] per axis, in axis order
+        self.pad_modes = _to_tuple_str(pad_mode, dim)             # broadcast a str to every axis
 
         Conv = getattr(torch.nn, f"Conv{dim}d")
         if separable:
@@ -60,6 +70,8 @@ class ConvBase(torch.nn.Module):
 
         self.norm = self._norm(norm, out_channels, dim)
 
+    
+
     def forward(self, x):
         x = self.preprocess(x)
         x = self.pad(x)
@@ -69,8 +81,12 @@ class ConvBase(torch.nn.Module):
         return self.postprocess(x)
 
     def pad(self, x):
-        if any(self.pad_tuple):
-            x = F.pad(x, self.pad_tuple, mode=self.pad_mode)
+        for axis, ((l, r), mode) in enumerate(zip(self.pads, self.pad_modes)):
+            if l or r:
+                p = [0] * (2 * self.dim)
+                p[2 * (self.dim - 1 - axis)] = l              # F.pad wants the last axis first
+                p[2 * (self.dim - 1 - axis) + 1] = r
+                x = F.pad(x, p, mode=mode)
         return x
 
     def preprocess(self, x):
