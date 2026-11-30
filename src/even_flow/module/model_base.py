@@ -1,3 +1,4 @@
+from even_flow.module.util.shuffle import FrameWise
 import torch
 from abc import ABC, abstractmethod
 from even_flow.config import ResNetLayerConfig
@@ -7,7 +8,7 @@ from even_flow.module.activation.ChannelwiseActivation import ChannelwiseActivat
 from even_flow.module.conv.ResNetLayer import ResNetLayer
 from even_flow.module.patch_attention.PatchAttentionBlock import PatchAttentionLayer
 from even_flow.module.util import Reshape3D, SpaceToDepth, DepthToSpace
-from even_flow.config import UpsampleConvLayerConfig, DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig, SpaceToDepthConfig, DepthToSpaceConfig, DiTLayerConfig
+from even_flow.config import UpsampleConvLayerConfig, DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig, SpaceToDepthConfig, DepthToSpaceConfig, DiTLayerConfig, FrameWiseConfig
 from even_flow.module.dit.DiTLayer import DiTLayer
 from dataclasses import replace
 
@@ -172,6 +173,10 @@ class ModelBase(torch.nn.Module):
 
         if isinstance(layer_config, DepthToSpaceConfig):
             return DepthToSpace(factor=layer_config.factor)
+
+        if isinstance(layer_config, FrameWiseConfig):
+            inner_layer = self._build_layer(layer_config.layer)
+            return FrameWise(inner_layer, receives_skip=layer_config.receives_skip, emit_skip=layer_config.emit_skip, no_skip=layer_config.no_skip)
 
         raise ValueError(f"Unknown layer config type: {layer_config}")
         return None

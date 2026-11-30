@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Any
 
 @dataclass(kw_only=True)
 class Reshape3DConfig:
@@ -21,3 +22,10 @@ class DepthToSpaceConfig:
     Configuration for a depth-to-space module. This converts a 4D tensor [B, C*(factor**2), H, W] to a 4D tensor [B, C, H*factor, W*factor] by rearranging blocks of channel data into the spatial dimensions.
     """
     factor: int = 2  # the factor by which to upsample the spatial dimensions and decrease the channel dimension. Must be >= 1.
+
+@dataclass(kw_only=True)
+class FrameWiseConfig:
+    layer: Any                       # a config for a 2D layer, e.g. PatchAttentionLayerConfig(dim=2, ...)
+    receives_skip: bool = False      # defaults so any runner code that reads these attributes still works
+    emit_skip: bool = False
+    no_skip: bool = False

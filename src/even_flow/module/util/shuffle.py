@@ -17,3 +17,13 @@ class DepthToSpace(nn.Module):
         if x.dim() == 5:
             return F.pixel_shuffle(x.transpose(1, 2), self.f).transpose(1, 2).contiguous()
         return F.pixel_shuffle(x, self.f)
+
+class FrameWise(torch.nn.Module):
+    def __init__(self, module):
+        super().__init__()
+        self.module = module
+
+    def forward(self, x):                                   # (B, C, T, H, W)
+        B, C, T, H, W = x.shape
+        y = self.module(x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W))
+        return y.reshape(B, T, *y.shape[1:]).permute(0, 2, 1, 3, 4)
