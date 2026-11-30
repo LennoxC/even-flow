@@ -41,21 +41,113 @@ class ConvolutionalVariationalAutoencoderConfig(VariationalAutoencoderConfig):
     static_layers: list[DownsampleConvLayerConfig | ConvLayerConfig | ResNetLayerConfig | ActivationLayerConfig | PatchAttentionLayerConfig] = None # list of layer configurations for the static encoder. If None, no static encoder will be used.
     norm: str = "group"
 
+        # ------------------------------------------------------------------ validation
+    @staticmethod
+    def _advance_channels(layer, channels: int) -> int:
+        """Return the channel count after `layer`. Raises on shape-changing layers it can't handle.
+        Class names are used instead of isinstance to avoid circular imports."""
+        name = layer.__class__.__name__
+
+        if name == "SpaceToDepthConfig":          # (C, H, W) -> (C*f^2, H/f, W/f)
+            return channels * layer.factor ** 2
+
+        if name == "DepthToSpaceConfig":          # (C, H, W) -> (C/f^2, H*f, W*f)
+            f2 = layer.factor ** 2
+            if channels % f2:
+                raise ValueError(
+                    f"DepthToSpace(factor={layer.factor}) needs a channel count divisible by {f2}, got {channels}."
+                )
+            return channels // f2
+
+        if name == "FrameWiseConfig":             # wraps a 2D layer; time is folded into batch
+            inner = layer.layer
+            if hasattr(inner, "in_channels"):
+                if inner.in_channels != channels:
+                    raise ValueError(
+                        f"FrameWise layer {inner} declares in_channels={inner.in_channels}, "
+                        f"but will receive {channels} channels."
+                    )
+                return inner.out_channels
+            inner_c = getattr(inner, "channels", None)   # e.g. PatchAttentionLayerConfig
+            if inner_c is not None and inner_c != channels:
+                raise ValueError(
+                    f"FrameWise layer {inner} declares channels={inner_c}, but will receive {channels} channels."
+                )
+            return channels
+
+        return channels  # caller handles layers with in/out channels and Reshape3D
+
+    def _walk_layers(self, layers, channels: int, label: str, skip_channels=None) -> int:
+        """Walk a layer list, validating declared in_channels. Returns the final channel count.
+        skip_channels: list of static-skip channel counts in consumption order (decoder only)."""
+        skip_idx = 0
+        for layer in layers:
+            name = layer.__class__.__name__
+
+            if name == "Reshape3DConfig":
+                T = layer.n_timesteps if layer.n_timesteps is not None else getattr(self, "n_timesteps", None)
+                if T is None:
+                    raise ValueError("Reshape3DConfig has no n_timesteps, and the model config does not define one.")
+                if layer.downsample:
+                    channels *= T                       # [B, C, T, H, W] -> [B, C*T, H, W]
+                elif channels % T == 0:
+                    channels //= T                      # [B, C*T, H, W] -> [B, C, T, H, W]
+                # else: static tensor broadcast across T, channel count unchanged
+                continue
+
+            if not hasattr(layer, "in_channels"):
+                # activations, attention, SpaceToDepth, DepthToSpace, FrameWise, ...
+                channels = self._advance_channels(layer, channels)
+                if name == "PatchAttentionLayerConfig" and getattr(layer, "channels", channels) != channels:
+                    raise ValueError(
+                        f"{label} layer {layer} declares channels={layer.channels}, "
+                        f"but will receive {channels} channels."
+                    )
+                continue
+
+            expected_in = channels
+            skip_note = ""
+            if skip_channels is not None and getattr(layer, "receives_skip", False):
+                expected_in += skip_channels[skip_idx]
+                skip_note = f" ({channels} from previous layer + {skip_channels[skip_idx]} from static skip)"
+                skip_idx += 1
+
+            if layer.in_channels != expected_in:
+                raise ValueError(
+                    f"{label} layer {layer} declares in_channels={layer.in_channels}, but will "
+                    f"receive {expected_in} channels at runtime{skip_note}. "
+                    f"Fix in_channels on this layer config."
+                )
+            channels = layer.out_channels
+        return channels
+
     def __post_init__(self):
-        # if a static encoder is used, validate the channel dims of the static encoder and decoder layers match for skip connections
+        # ---- encoder: input_dim[0] -> ... -> probabilistic_layer.channels
+        input_dim = getattr(self, "input_dim", None)
+        if input_dim is not None:
+            enc_out = self._walk_layers(self.encoder_layers, input_dim[0], "Encoder")
+            if enc_out != self.probabilistic_layer.channels:
+                raise ValueError(
+                    f"Encoder produces {enc_out} channels, but probabilistic_layer.channels="
+                    f"{self.probabilistic_layer.channels}."
+                )
+
+        # ---- static encoder / decoder skips
         if self.static_layers is None:
             return
 
-        # if static layers are used but the static_dim is not specified, raise an error
         if self.static_dim is None:
             raise ValueError(
                 "static_layers is not None but static_dim is None. "
                 "If static_layers are used, static_dim must be specified."
             )
 
+        # validate the static encoder's own channel flow (e.g. 4 -> SpaceToDepth(4) -> 64)
+        self._walk_layers(self.static_layers, self.static_dim[0], "Static encoder")
+
         emit_channels = [
             layer.out_channels for layer in self.static_layers
-            if getattr(layer, 'emit_skip', False)
+            if getattr(layer, "emit_skip", False)
         ]
 
         if self.decoder_layers is not None:
@@ -63,13 +155,13 @@ class ConvolutionalVariationalAutoencoderConfig(VariationalAutoencoderConfig):
         else:
             decoder_configs = [
                 replace(layer, downsample=not layer.downsample) if isinstance(layer, Reshape3DConfig)
-                else layer.convert_to_decoder_layer() if hasattr(layer, 'convert_to_decoder_layer') else layer
+                else layer.convert_to_decoder_layer() if hasattr(layer, "convert_to_decoder_layer") else layer
                 for layer in reversed(self.encoder_layers)
             ]
 
         receive_layers = [
             layer for layer in decoder_configs
-            if getattr(layer, 'receives_skip', False)
+            if getattr(layer, "receives_skip", False)
         ]
 
         if len(emit_channels) != len(receive_layers):
@@ -81,39 +173,7 @@ class ConvolutionalVariationalAutoencoderConfig(VariationalAutoencoderConfig):
 
         # decoder consumes skips coarse->fine, i.e. reversed relative to emission order
         skip_channels = list(reversed(emit_channels))
-        running_channels = self.probabilistic_layer.channels
-        skip_idx = 0
-
-        for layer in decoder_configs:
-            # Reshape3D changes the channel count seen by the next layer but has no in/out channels.
-            if layer.__class__.__name__ == "Reshape3DConfig": # cannot call instanceof because Reshape3DConfig is not imported here (to avoid circular imports)
-                T = layer.n_timesteps if layer.n_timesteps is not None else getattr(self, "n_timesteps", None)
-                if T is None:
-                    raise ValueError("Reshape3DConfig has no n_timesteps, and the model config does not define one.")
-                if layer.downsample:
-                    running_channels *= T               # [B, C, T, H, W] -> [B, C*T, H, W]
-                elif running_channels % T == 0:
-                    running_channels //= T              # [B, C*T, H, W] -> [B, C, T, H, W]
-                # else: static tensor broadcast across T, channel count unchanged
-                continue
-
-            if not hasattr(layer, 'in_channels'):
-                # ActivationLayerConfig, PatchAttentionLayerConfig etc. don't change channels
-                continue
-
-            expected_in = running_channels
-            skip_note = ""
-            if getattr(layer, 'receives_skip', False):
-                expected_in += skip_channels[skip_idx]
-                skip_note = f" ({running_channels} from previous layer + {skip_channels[skip_idx]} from static skip)"
-                skip_idx += 1
-
-            if layer.in_channels != expected_in:
-                raise ValueError(
-                    f"Decoder layer {layer} declares in_channels={layer.in_channels}, but will "
-                    f"receive {expected_in} channels at runtime{skip_note}. "
-                    f"Fix in_channels on this layer config."
-                )
-
-            running_channels = layer.out_channels
+        self._walk_layers(
+            decoder_configs, self.probabilistic_layer.channels, "Decoder", skip_channels=skip_channels
+        )
 
