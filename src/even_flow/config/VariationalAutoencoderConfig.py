@@ -2,6 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from even_flow.config.ActivationLayerConfig import ChannelwiseActivationLayerConfig
+from dataclasses import replace
 
 @dataclass(kw_only=True)
 class VariationalAutoencoderConfig:
@@ -18,6 +19,7 @@ class VariationalAutoencoderConfig:
 
     channelwise_activation: ChannelwiseActivationLayerConfig = None # configuration for channelwise activation layer. If None, no channelwise activation layer will be used.
     activation: str = "GELU" # activation function
+    n_timesteps: int = None # if using a temporal model, the number of timesteps should be passed here. This will be passed to the Reshape3D layer if used.
 
 @dataclass
 class ConvolutionalVariationalAutoencoderConfig(VariationalAutoencoderConfig):
@@ -60,7 +62,8 @@ class ConvolutionalVariationalAutoencoderConfig(VariationalAutoencoderConfig):
             decoder_configs = self.decoder_layers
         else:
             decoder_configs = [
-                layer.convert_to_decoder_layer() if hasattr(layer, 'convert_to_decoder_layer') else layer
+                replace(layer, downsample=not layer.downsample) if isinstance(layer, Reshape3DConfig)
+                else layer.convert_to_decoder_layer() if hasattr(layer, 'convert_to_decoder_layer') else layer
                 for layer in reversed(self.encoder_layers)
             ]
 
@@ -82,8 +85,20 @@ class ConvolutionalVariationalAutoencoderConfig(VariationalAutoencoderConfig):
         skip_idx = 0
 
         for layer in decoder_configs:
+            # Reshape3D changes the channel count seen by the next layer but has no in/out channels.
+            if layer.__class__.__name__ == "Reshape3DConfig": # cannot call instanceof because Reshape3DConfig is not imported here (to avoid circular imports)
+                T = layer.n_timesteps if layer.n_timesteps is not None else getattr(self, "n_timesteps", None)
+                if T is None:
+                    raise ValueError("Reshape3DConfig has no n_timesteps, and the model config does not define one.")
+                if layer.downsample:
+                    running_channels *= T               # [B, C, T, H, W] -> [B, C*T, H, W]
+                elif running_channels % T == 0:
+                    running_channels //= T              # [B, C*T, H, W] -> [B, C, T, H, W]
+                # else: static tensor broadcast across T, channel count unchanged
+                continue
+
             if not hasattr(layer, 'in_channels'):
-                # ActivationLayerConfig, PatchAttentionLayerConfig (uses `channels` not in/out) etc.
+                # ActivationLayerConfig, PatchAttentionLayerConfig etc. don't change channels
                 continue
 
             expected_in = running_channels

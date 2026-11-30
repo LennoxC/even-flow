@@ -1,7 +1,7 @@
 import pytest
 import torch
 from even_flow.module.autoencoder.VariationalAutoencoder import ConvolutionalVariationalAutoencoder
-from even_flow.config import ConvolutionalVariationalAutoencoderConfig, ProbabilisticLayerConfig, DownsampleConvLayerConfig, UpsampleConvLayerConfig, ResNetLayerConfig, ConvLayerConfig, ActivationLayerConfig, PatchAttentionLayerConfig
+from even_flow.config import ConvolutionalVariationalAutoencoderConfig, ProbabilisticLayerConfig, DownsampleConvLayerConfig, UpsampleConvLayerConfig, ResNetLayerConfig, ConvLayerConfig, ActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig
 
 CONFIGS = [
     # test with solely ConvLayer layers. These are the simplest layers and have no activation function.
@@ -74,9 +74,69 @@ CONFIGS = [
         ],
         activation="GELU",
         norm="group"),
+
+        # 3D static encoder with reshape
+        ConvolutionalVariationalAutoencoderConfig(
+                input_dim=(3, 5, 128, 128),
+                encoder_layers=[
+                    DownsampleConvLayerConfig(dim=3, in_channels=3, out_channels=16, kernel_size=(1, 3, 3), downsample_method="trilinear", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+                    ActivationLayerConfig(activation="GELU"),
+                    DownsampleConvLayerConfig(dim=3, in_channels=16, out_channels=32, kernel_size=(1, 3, 3), downsample_method="trilinear", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+                    ActivationLayerConfig(activation="ReLU"),
+                    Reshape3DConfig(downsample=True, n_timesteps=5), # reshape the tensor to [B, T*C, H, W] before the probabilistic layer
+                    DownsampleConvLayerConfig(dim=2, in_channels=32*5, out_channels=32*5, kernel_size=3, downsample_method="bilinear"),
+                    ActivationLayerConfig(activation="SiLU"),
+                ],
+                probabilistic_layer=ProbabilisticLayerConfig(latent_dim=32*5, channels=32*5),
+                decoder_layers=[
+                    UpsampleConvLayerConfig(dim=2, in_channels=(32*5 + 64), out_channels=32*5, kernel_size=3, upsample_method="nearest", receives_skip=True),
+                    ActivationLayerConfig(activation="GELU"),
+                    Reshape3DConfig(downsample=False, n_timesteps=5), # reshape the tensor to [B, T, C, H, W] before the decoder
+                    UpsampleConvLayerConfig(dim=3, in_channels=(32+32), out_channels=16, kernel_size=3, upsample_method="trilinear", sample_factor=(1, 2, 2), separable=True, receives_skip=True),
+                    ActivationLayerConfig(activation="GELU"),
+                    UpsampleConvLayerConfig(dim=3, in_channels=(16+16), out_channels=3, kernel_size=3, upsample_method="trilinear", sample_factor=(1, 2, 2), separable=True, receives_skip=True),
+                    ActivationLayerConfig(activation="Sigmoid")
+                ],
+                static_dim=(3, 128, 128),
+                static_layers=[ # the decoder will 
+                    ResNetLayerConfig(dim=2, in_channels=3, out_channels=16, kernel_size=3, activation="GELU", sampling="downsample", downsample_method="max", emit_skip=True),
+                    ResNetLayerConfig(dim=2, in_channels=16, out_channels=32, kernel_size=3, activation="GELU", sampling="downsample", downsample_method="avg", emit_skip=True),
+                    ResNetLayerConfig(dim=2, in_channels=32, out_channels=64, kernel_size=3, activation="GELU", sampling="downsample", downsample_method="max", emit_skip=True)
+                ],
+                activation="GELU",
+                norm="group"),
+
+        # 3D static encoder without reshape
+        ConvolutionalVariationalAutoencoderConfig(
+                input_dim=(3, 5, 128, 128),
+                encoder_layers=[
+                    DownsampleConvLayerConfig(dim=3, in_channels=3, out_channels=16, kernel_size=(1, 3, 3), downsample_method="trilinear", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+                    ActivationLayerConfig(activation="GELU"),
+                    DownsampleConvLayerConfig(dim=3, in_channels=16, out_channels=32, kernel_size=(1, 3, 3), downsample_method="trilinear", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+                    ActivationLayerConfig(activation="ReLU"),
+                    DownsampleConvLayerConfig(dim=3, in_channels=32, out_channels=32, kernel_size=(1, 3, 3), downsample_method="trilinear", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+                    ActivationLayerConfig(activation="SiLU"),
+                ],
+                probabilistic_layer=ProbabilisticLayerConfig(dim=3, latent_dim=32, channels=32),
+                decoder_layers=[
+                    UpsampleConvLayerConfig(dim=3, in_channels=(32+64), out_channels=32, kernel_size=(1, 3, 3), upsample_method="trilinear", sample_factor=(1, 2, 2), separable=True, receives_skip=True),
+                    ActivationLayerConfig(activation="GELU"),
+                    UpsampleConvLayerConfig(dim=3, in_channels=(32+32), out_channels=16, kernel_size=(1, 3, 3), upsample_method="trilinear", sample_factor=(1, 2, 2), separable=True, receives_skip=True),
+                    ActivationLayerConfig(activation="GELU"),
+                    UpsampleConvLayerConfig(dim=3, in_channels=(16+16), out_channels=3, kernel_size=(1, 3, 3), upsample_method="trilinear", sample_factor=(1, 2, 2), separable=True, receives_skip=True),
+                    ActivationLayerConfig(activation="Sigmoid")
+                ],
+                static_dim=(3, 128, 128),
+                static_layers=[ # the decoder will handle unsqueezing the static skips to 3D if necessary
+                    ResNetLayerConfig(dim=2, in_channels=3, out_channels=16, kernel_size=3, activation="GELU", sampling="downsample", downsample_method="max", emit_skip=True),
+                    ResNetLayerConfig(dim=2, in_channels=16, out_channels=32, kernel_size=3, activation="GELU", sampling="downsample", downsample_method="avg", emit_skip=True),
+                    ResNetLayerConfig(dim=2, in_channels=32, out_channels=64, kernel_size=3, activation="GELU", sampling="downsample", downsample_method="max", emit_skip=True)
+                ],
+                activation="GELU",
+                norm="group"),
 ]
 
-@pytest.fixture(params=CONFIGS, ids=["minimal_static_encoder", "static_encoder_with_attention"])
+@pytest.fixture(params=CONFIGS, ids=["minimal_static_encoder", "static_encoder_with_attention", "3d_static_encoder_with_reshape", "3d_static_encoder_without_reshape"])
 def model_and_input(request):
     config = request.param
     model = ConvolutionalVariationalAutoencoder(config)
@@ -128,8 +188,7 @@ def test_inference_time(model_and_input):
     model.eval()
     with torch.no_grad():
         static_skips = model.precompute_static_skips(static) # compute the static skips once
-        z = torch.randn(1, 64, 16, 16) # B, C, W, H sample a random latent vector (in practice, this will come from the flow model)
-        
+        z = torch.randn(1, *model.find_latent_dim_shape())
         out = model.decode(z, static_skips) # decode using the precomputed static skips
 
         assert out.shape == x.shape, f"Expected output shape {x.shape}, but got {out.shape}"

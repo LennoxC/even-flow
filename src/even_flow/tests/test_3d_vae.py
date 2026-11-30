@@ -1,7 +1,7 @@
 import pytest
 import torch
 from even_flow.module.autoencoder.VariationalAutoencoder import ConvolutionalVariationalAutoencoder
-from even_flow.config import ConvolutionalVariationalAutoencoderConfig, ProbabilisticLayerConfig, DownsampleConvLayerConfig, UpsampleConvLayerConfig, ResNetLayerConfig, ConvLayerConfig, ActivationLayerConfig, PatchAttentionLayerConfig
+from even_flow.config import ConvolutionalVariationalAutoencoderConfig, ProbabilisticLayerConfig, DownsampleConvLayerConfig, UpsampleConvLayerConfig, ResNetLayerConfig, ConvLayerConfig, ActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig
 
 """
 Testing conv layers in 3D. The VariationalAutoencoder should be able to handle 3D inputs and outputs -e.g. time varying 2D reanalysis, or 3D reanalysis.
@@ -56,14 +56,39 @@ CONFIGS = [
             ActivationLayerConfig(activation="ReLU")
         ],
         probabilistic_layer=ProbabilisticLayerConfig(dim=3, latent_dim=64, channels=64, logvar_clamp=(-30.0, 30.0)),
-        activation="GELU")
+        activation="GELU"),
+
+    # Simplest test. 
+    ConvolutionalVariationalAutoencoderConfig(
+        input_dim=(3, 5, 128, 128), # C, T, H, W
+        encoder_layers=[
+            DownsampleConvLayerConfig(dim=3, in_channels=3, out_channels=16, kernel_size=(1, 3, 3), downsample_method="max", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+            ActivationLayerConfig(activation="GELU"),
+            DownsampleConvLayerConfig(dim=3, in_channels=16, out_channels=32, kernel_size=(1, 3, 3), downsample_method="avg", separable=True, sample_factor=(1, 2, 2)), # downsample only in H and W
+            ActivationLayerConfig(activation="ReLU"),
+            Reshape3DConfig(downsample=True, n_timesteps=5), # reshape the tensor to [B, T*C, H, W] before the probabilistic layer
+            DownsampleConvLayerConfig(dim=2, in_channels=32*5, out_channels=32*5, kernel_size=3, downsample_method="max"),
+            ActivationLayerConfig(activation="SiLU"),
+        ],
+        probabilistic_layer=ProbabilisticLayerConfig(dim=2, latent_dim=32*5, channels=32*5),
+        decoder_layers=[
+            UpsampleConvLayerConfig(dim=2, in_channels=32*5, out_channels=32*5, kernel_size=3, upsample_method="nearest"),
+            ActivationLayerConfig(activation="GELU"),
+            Reshape3DConfig(downsample=False, n_timesteps=5), # reshape the tensor to [B, T, C, H, W] before the decoder
+            UpsampleConvLayerConfig(dim=3, in_channels=32, out_channels=16, kernel_size=(1, 3, 3), sample_factor=(1, 2, 2), upsample_method="trilinear", separable=True),
+            ActivationLayerConfig(activation="GELU"),
+            UpsampleConvLayerConfig(dim=3, in_channels=16, out_channels=3, kernel_size=(1, 3, 3), separable=True, sample_factor=(1, 2, 2), upsample_method="nearest"),
+            ActivationLayerConfig(activation="Sigmoid")
+        ],
+        activation="GELU",
+        norm="group")
 ]
 
 @pytest.fixture(autouse=True)
 def _seed():
     torch.manual_seed(487)
 
-@pytest.fixture(params=CONFIGS, ids=["conv_only", "resnet", "no_decoder_mirrors_encoder"])
+@pytest.fixture(params=CONFIGS, ids=["conv_only", "resnet", "no_decoder_mirrors_encoder", "reshape_3d"])
 def model_and_input(request):
     config = request.param
     model = ConvolutionalVariationalAutoencoder(config)

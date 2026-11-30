@@ -7,6 +7,7 @@ from .ProbabilisticLayerConfig import ProbabilisticLayerConfig
 from .UNetConfig import UNetConfig
 from .TimeEncoderConfig import TimeEncoderConfig
 from .DiTLayerConfig import DiTLayerConfig
+from .UtilityConfig import Reshape3DConfig
 
 __all__ = ["VariationalAutoencoderConfig", 
            "ConvolutionalVariationalAutoencoderConfig", 
@@ -20,4 +21,5 @@ __all__ = ["VariationalAutoencoderConfig",
            "ProbabilisticLayerConfig", 
            "UNetConfig", 
            "TimeEncoderConfig", 
-           "DiTLayerConfig"]
+           "DiTLayerConfig",
+           "Reshape3DConfig"]

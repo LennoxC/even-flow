@@ -77,6 +77,11 @@ class UNetBase(UModelBase):
     def _run_decoder(self, x, skips, emb=None):
         for i, layer in enumerate(self.decoder):
             if getattr(layer, "receives_skip", False):
+                # skip connections are usually 2D, but the decoder may be 3D. If this is the case, unsqueeze the skip to 3D by adding a singleton depth dimension.
+                if x.dim() == 5 and skips[-1].dim() == 4:
+                    skips[-1] = skips[-1].unsqueeze(2)
+
+                # concatenation happens along the channel dimension.
                 x = torch.cat((x, skips.pop()), dim=1)
             x = self._inject_time(x, emb, i)
             x = self._apply_layer(layer, x, emb)
