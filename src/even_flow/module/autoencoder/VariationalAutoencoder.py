@@ -1,5 +1,6 @@
 from even_flow.module.activation.ChannelwiseActivation import ChannelwiseActivation
 import torch
+from torch.utils.checkpoint import checkpoint
 from abc import ABC, abstractmethod
 from even_flow.config import VariationalAutoencoderConfig, ConvolutionalVariationalAutoencoderConfig, ResNetLayerConfig
 from even_flow.module.conv.ConvLayer import UpsampleConvLayer, DownsampleConvLayer, ConvLayer
@@ -12,6 +13,7 @@ from even_flow.module.vae.ProbabilisticLayer import ProbabilisticLatentEncoder, 
 from even_flow.module.autoencoder.StaticEncoder import StaticEncoder
 from even_flow.module.autoencoder.Decoder import Decoder
 from even_flow.module.model_base import UModelBase
+from even_flow.module.util import make_segments, run_segment
 
 class VariationalAutoencoderBase(UModelBase):
     """
@@ -29,12 +31,14 @@ class VariationalAutoencoderBase(UModelBase):
 
     Parsing of the config file is handled in the build_encoder and build_decoder methods. This might get moved into a separate config parser class in the future.
     """
-    def __init__(self, config: VariationalAutoencoderConfig):
+    def __init__(self, config):
         super().__init__()
         self.config = config
+        self.use_checkpoint = bool(getattr(config, "use_checkpoint", False))
+        self.checkpoint_group_size = int(getattr(config, "checkpoint_group_size", 4))
+        self._enc_segments = None
         self.encoder = self.build_encoder()
         self.decoder = self.build_decoder()
-
         if self.config.static_layers is not None:
             self.static_encoder = self.build_static_encoder()
 
@@ -46,7 +50,16 @@ class VariationalAutoencoderBase(UModelBase):
         pass
 
     def encode(self, x):
-        return self.encoder(x)      # mean, log_var
+        layers = list(self.encoder)
+        body, prob = layers[:-1], layers[-1]
+        if self._enc_segments is None:
+            self._enc_segments = make_segments(body, group_size=self.checkpoint_group_size)
+        for segment in self._enc_segments:
+            if self.use_checkpoint and torch.is_grad_enabled():
+                x = checkpoint(run_segment, segment, x, use_reentrant=False)
+            else:
+                x = run_segment(segment, x)
+        return prob(x)      # mean, log_var
 
     def sample(self, mean, log_var):
         # when model.eval() is called, the model is in evaluation mode and we should return the mean of the latent space instead of sampling from it
@@ -153,7 +166,10 @@ class ConvolutionalVariationalAutoencoder(VariationalAutoencoderBase):
         for layer_config in configs:
             layers.append(self._build_layer(layer_config))
             receive_flags.append(getattr(layer_config, 'receives_skip', False))
-        return Decoder(layers, receive_flags, channelwise_activation=self.build_channelwise_activation())
+        return Decoder(layers, receive_flags,
+               channelwise_activation=self.build_channelwise_activation(),
+               use_checkpoint=self.use_checkpoint,
+               checkpoint_group_size=self.checkpoint_group_size)
 
     def build_static_encoder(self):
         layers, emit_flags = [], []

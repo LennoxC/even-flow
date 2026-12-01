@@ -20,7 +20,7 @@ class VariationalAutoencoderConfig:
     channelwise_activation: ChannelwiseActivationLayerConfig = None # configuration for channelwise activation layer. If None, no channelwise activation layer will be used.
     activation: str = "GELU" # activation function
     n_timesteps: int = None # if using a temporal model, the number of timesteps should be passed here. This will be passed to the Reshape3D layer if used.
-    use_checkpoint: bool = False
+    use_checkpoint: bool = True
     checkpoint_group_size: int = 4
 
 @dataclass
