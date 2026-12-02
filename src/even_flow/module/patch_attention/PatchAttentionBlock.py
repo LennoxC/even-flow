@@ -1,24 +1,21 @@
-import math
 import torch
 import torch.nn.functional as F
 
+
 class PatchAttentionLayer(torch.nn.Module):
     """
-    A patch-based multi-head self-attention layer (1d, 2d, 3d), intended to be inserted
-    between convolutional stages of an encoder/decoder (e.g. at the bottleneck of a VAE,
-    or at low-resolution stages where attention is affordable).
+    Patch-based multi-head self-attention (1d, 2d, 3d). Pre-norm, residual, zero-init output projection.
 
-    - Pre-norm: GroupNorm is applied before attention
-    - Residual: output is x + attention(norm(x)) so the block can be skipped early in training.
-    - Zero-initialized output projection: at init, this layer is the identity function,
-      which avoids destabilizing the surrounding conv stack when attention is first introduced.
-    - The spatial/volumetric dims are split into non-overlapping patches
-      (like ViT) before computing attention, so the token count is (N / patch_size^dim)
-      rather than N. Set patch_size=1 for standard pixel-wise self-attention.
-
-    Only supports self-attention over a single feature map (no cross-attention / conditioning).
-    Input and output shapes are identical: (B, C, *spatial_dims).
+    unpatch_mode:
+        "transpose" (default): ConvTranspose with kernel == stride. Original behaviour; state-dict
+                     keys are unchanged, so old checkpoints load. Prone to patch-grid (checkerboard)
+                     artifacts because each phase of the patch has independent weights.
+        "interp":    Interpolating upsample followed by a 3x3 conv. No per-phase weights, so it cannot
+                     learn a block pattern, and the conv mixes across patch boundaries.
+    unpatch_depthwise: only for "interp". Use a depthwise 3x3 conv (cheaper).
     """
+
+    UNPATCH_MODES = ("transpose", "interp")
 
     def __init__(self,
                  dim: int,
@@ -27,10 +24,14 @@ class PatchAttentionLayer(torch.nn.Module):
                  patch_size: int = 1,
                  norm: str = "group",
                  dropout: float = 0.0,
+                 unpatch_mode: str = "transpose",
+                 unpatch_depthwise: bool = False,
                  **kwargs):
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError(f"channels ({channels}) must be divisible by num_heads ({num_heads})")
+        if unpatch_mode not in self.UNPATCH_MODES:
+            raise ValueError(f"unpatch_mode must be one of {self.UNPATCH_MODES}, got {unpatch_mode!r}")
 
         self.dim = dim
         self.channels = channels
@@ -38,23 +39,29 @@ class PatchAttentionLayer(torch.nn.Module):
         self.head_dim = channels // num_heads
         self.patch_size = patch_size
         self.dropout = dropout
+        self.unpatch_mode = unpatch_mode
 
         self.norm = self._norm(norm, channels, dim)
 
-        # patch embedding: gathers a patch_size^dim neighborhood into the channel dim via a strided conv,
-        # then projects back out. If patch_size == 1, this degenerates to pointwise (1x1) convs.
         conv_cls = getattr(torch.nn, f"Conv{dim}d")
         self.to_qkv = conv_cls(channels, channels * 3, kernel_size=patch_size, stride=patch_size, padding=0)
 
-        # output projection: zero-initialized so this block starts as an identity function
         self.to_out = conv_cls(channels, channels, kernel_size=1)
         torch.nn.init.zeros_(self.to_out.weight)
         torch.nn.init.zeros_(self.to_out.bias)
 
         if patch_size > 1:
-            # projects attended patch tokens back up to full spatial resolution
-            conv_transpose_cls = getattr(torch.nn, f"ConvTranspose{dim}d")
-            self.unpatch = conv_transpose_cls(channels, channels, kernel_size=patch_size, stride=patch_size, padding=0)
+            if unpatch_mode == "transpose":
+                conv_transpose_cls = getattr(torch.nn, f"ConvTranspose{dim}d")
+                self.unpatch = conv_transpose_cls(channels, channels, kernel_size=patch_size,
+                                                  stride=patch_size, padding=0)
+            else:
+                mode = {1: "linear", 2: "bilinear", 3: "trilinear"}[dim]
+                self.unpatch = torch.nn.Sequential(
+                    torch.nn.Upsample(scale_factor=patch_size, mode=mode, align_corners=False),
+                    conv_cls(channels, channels, kernel_size=3, padding=1, padding_mode="reflect",
+                             groups=channels if unpatch_depthwise else 1),
+                )
         else:
             self.unpatch = None
 
@@ -63,12 +70,12 @@ class PatchAttentionLayer(torch.nn.Module):
             return torch.nn.GroupNorm(min(512, channels), channels)
         if norm == "batch":
             return getattr(torch.nn, f"BatchNorm{dim}d")(channels)
-        else:
-            raise ValueError(f"Invalid normalization type: {norm}. Supported types are 'group' and 'batch'.")
+        raise ValueError(f"Invalid normalization type: {norm}. Supported types are 'group' and 'batch'.")
 
     def __str__(self):
         return (f"PatchAttentionLayer{self.dim}d, channels={self.channels}, "
-                f"num_heads={self.num_heads}, patch_size={self.patch_size})")
+                f"num_heads={self.num_heads}, patch_size={self.patch_size}, "
+                f"unpatch_mode={self.unpatch_mode})")
 
     def forward(self, x):
         residual = x
@@ -80,15 +87,13 @@ class PatchAttentionLayer(torch.nn.Module):
                 f"Spatial dims {tuple(spatial_shape)} must be divisible by patch_size ({self.patch_size})"
             )
 
-        qkv = self.to_qkv(x)  # (B, 3*C, *patched_spatial_dims)
+        qkv = self.to_qkv(x)
         patched_shape = qkv.shape[2:]
         b = qkv.shape[0]
 
-        # flatten spatial/volumetric dims into a single token dimension: (B, 3*C, N)
         qkv = qkv.flatten(2)
-        q, k, v = qkv.chunk(3, dim=1)  # each (B, C, N)
+        q, k, v = qkv.chunk(3, dim=1)
 
-        # split channels into heads: (B, num_heads, head_dim, N) -> (B, num_heads, N, head_dim)
         def to_heads(t):
             return t.view(b, self.num_heads, self.head_dim, -1).transpose(-1, -2)
 
@@ -97,9 +102,8 @@ class PatchAttentionLayer(torch.nn.Module):
         attn = F.scaled_dot_product_attention(
             q, k, v,
             dropout_p=self.dropout if self.training else 0.0,
-        )  # (B, num_heads, N, head_dim)
+        )
 
-        # merge heads back: (B, num_heads, N, head_dim) -> (B, C, N)
         attn = attn.transpose(-1, -2).reshape(b, self.channels, -1)
         attn = attn.view(b, self.channels, *patched_shape)
 

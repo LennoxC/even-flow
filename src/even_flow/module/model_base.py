@@ -157,7 +157,9 @@ class ModelBase(torch.nn.Module):
                 patch_size=layer_config.patch_size if hasattr(layer_config, 'patch_size') else 1,
                 norm=layer_config.norm if hasattr(layer_config, 'norm') else "group",
                 dropout=layer_config.dropout if hasattr(layer_config, 'dropout') else 0.0,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'channels', 'num_heads', 'patch_size', 'norm', 'dropout', 'emit_skip', 'receives_skip']}
+                unpatch_mode=layer_config.unpatch_mode if hasattr(layer_config, 'unpatch_mode') else "transpose",
+                unpatch_depthwise=layer_config.unpatch_depthwise if hasattr(layer_config, 'unpatch_depthwise') else False,
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'channels', 'num_heads', 'patch_size', 'norm', 'dropout', 'emit_skip', 'receives_skip', 'unpatch_mode', 'unpatch_depthwise']}
             )
 
         if isinstance(layer_config, Reshape3DConfig):
