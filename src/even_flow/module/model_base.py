@@ -7,8 +7,8 @@ from even_flow.module.activation.ActivationLayer import ActivationLayer
 from even_flow.module.activation.ChannelwiseActivation import ChannelwiseActivation
 from even_flow.module.conv.ResNetLayer import ResNetLayer
 from even_flow.module.patch_attention.PatchAttentionBlock import PatchAttentionLayer
-from even_flow.module.util import Reshape3D, SpaceToDepth, DepthToSpace
-from even_flow.config import UpsampleConvLayerConfig, DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig, SpaceToDepthConfig, DepthToSpaceConfig, DiTLayerConfig, FrameWiseConfig
+from even_flow.module.util import Reshape3D, SpaceToDepth, DepthToSpace, FixedBlur
+from even_flow.config import UpsampleConvLayerConfig, DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig, SpaceToDepthConfig, DepthToSpaceConfig, DiTLayerConfig, FrameWiseConfig, FixedBlurConfig
 from even_flow.module.dit.DiTLayer import DiTLayer
 from dataclasses import replace
 
@@ -35,6 +35,9 @@ class ModelBase(torch.nn.Module):
 
         if isinstance(layer_config, ChannelwiseActivationLayerConfig):
             return ChannelwiseActivation(activations=layer_config.activations, dim=layer_config.dim)
+
+        if isinstance(layer_config, FixedBlurConfig):
+            return FixedBlur()
 
         if isinstance(layer_config, DiTLayerConfig):
             cond_dim = None

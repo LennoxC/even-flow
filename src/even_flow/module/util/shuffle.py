@@ -27,3 +27,12 @@ class FrameWise(torch.nn.Module):
         B, C, T, H, W = x.shape
         y = self.module(x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W))
         return y.reshape(B, T, *y.shape[1:]).permute(0, 2, 1, 3, 4)
+
+class FixedBlur(torch.nn.Module):
+    def forward(self, x):
+        B, C, T, H, W = x.shape
+        y = x.reshape(B, C * T, H, W)
+        y = F.pad(y, (1, 1, 1, 1), mode="reflect")
+        y = (y[..., :-2] + 2 * y[..., 1:-1] + y[..., 2:]) * 0.25
+        y = (y[..., :-2, :] + 2 * y[..., 1:-1, :] + y[..., 2:, :]) * 0.25
+        return y.reshape(B, C, T, H, W)
