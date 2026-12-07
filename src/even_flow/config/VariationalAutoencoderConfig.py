@@ -1,11 +1,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 
+from even_flow.config.ConfigBase import ModelBaseConfig
 from even_flow.config.ActivationLayerConfig import ChannelwiseActivationLayerConfig
 from dataclasses import replace
 
 @dataclass(kw_only=True)
-class VariationalAutoencoderConfig:
+class VariationalAutoencoderConfig(ModelBaseConfig):
     """
     Base configuration for a variational autoencoder. This class is intended to be subclassed for specific types of VAEs, such as convolutional VAEs or fully connected VAEs.
     
