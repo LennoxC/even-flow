@@ -28,6 +28,7 @@ class ConvLayerConfig:
     emit_skip: bool = False # whether to emit a skip connection to the decoder
     no_skip: bool = False # whether to disable skip connections for this layer. This is used in the encoder to determine which layers should not emit skip connections to the decoder. If True, the output of this layer will not be passed to the decoder as a skip connection.
     pad_mode: str = "reflect" # padding mode for the convolution (reflect, replicate, circular, or constant)
+    icnr_factor: int = None # if not None, use ICNR initialization with this factor for the convolution weights. This is intended for use in upsampling layers to reduce checkerboard artifacts.
 
     def __post_init__(self):
         if self.separable and self.dim < 3:

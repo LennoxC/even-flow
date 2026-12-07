@@ -109,7 +109,7 @@ class ModelBase(torch.nn.Module):
                 **{k: v for k, v in layer_config.__dict__.items()
                 if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'sampling',
                                 'sample_factor', 'upsample_method', 'downsample_method', 'activation',
-                                'emit_skip', 'receives_skip', 'time_conditioned', 'cond_dim', 'pad_mode']}
+                                'emit_skip', 'receives_skip', 'time_conditioned', 'cond_dim', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, UpsampleConvLayerConfig):
@@ -123,7 +123,7 @@ class ModelBase(torch.nn.Module):
                 pad_mode=layer_config.pad_mode,
                 upsample_method=layer_config.upsample_method if hasattr(layer_config, 'upsample_method') else "nearest",
                 sample_factor=layer_config.sample_factor if hasattr(layer_config, 'sample_factor') else 2,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'upsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode']}
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'upsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, DownsampleConvLayerConfig):
@@ -137,11 +137,12 @@ class ModelBase(torch.nn.Module):
                 pad_mode=layer_config.pad_mode,
                 downsample_method=layer_config.downsample_method if hasattr(layer_config, 'downsample_method') else "strided",
                 sample_factor=layer_config.sample_factor if hasattr(layer_config, 'sample_factor') else 2,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'downsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode']}
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'downsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, ConvLayerConfig):
             return ConvLayer(
+                icnr_factor=layer_config.icnr_factor if hasattr(layer_config, 'icnr_factor') else None,
                 dim=layer_config.dim,
                 in_channels=layer_config.in_channels,
                 out_channels=layer_config.out_channels,
@@ -149,7 +150,7 @@ class ModelBase(torch.nn.Module):
                 norm=norm,
                 separable=layer_config.separable if hasattr(layer_config, 'separable') else False,
                 pad_mode=layer_config.pad_mode,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'emit_skip', 'receives_skip', 'pad_mode']}
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'emit_skip', 'receives_skip', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, PatchAttentionLayerConfig):
