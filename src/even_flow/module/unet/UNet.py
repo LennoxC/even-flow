@@ -32,16 +32,15 @@ class StaticInject(torch.nn.Module):
         torch.nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor, static: torch.Tensor) -> torch.Tensor:
-        # if x is 5D (B, C, T, H, W) and static is 4D (B or 1, C_static, H, W), broadcast static over time
-        if static.dim() == 4 and x.dim() == 5:
-            static = static.unsqueeze(2).expand(-1, -1, x.shape[2], -1, -1)
-        # if static is 4D (B or 1, C_static, H, W) and x is 4D (B, C, H, W), broadcast static over batch if necessary
-        if static.dim() == 4 and x.dim() == 4 and static.shape[0] != x.shape[0] and static.shape[0] == 1:
-            static = static.expand(x.shape[0], -1, -1, -1)
-        
         # if static and x have different spatial dimensions, average pool static to match x
         if static.shape[-2:] != x.shape[-2:]:
             static = F.adaptive_avg_pool2d(static, x.shape[-2:])
+
+        # input static must be 2d.
+        # if x is 5d (B, C, T, H, W), we broadcast static over the time dimension
+        if static.dim() == 4 and x.dim() == 5:
+            static = static.unsqueeze(2).expand(-1, -1, x.shape[2], -1, -1)
+
         return x + self.proj(static.to(x.dtype))
 
 
