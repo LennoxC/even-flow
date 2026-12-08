@@ -36,12 +36,14 @@ class StaticInject(torch.nn.Module):
         if static.shape[-2:] != x.shape[-2:]:
             static = F.adaptive_avg_pool2d(static, x.shape[-2:])
 
+        static = self.proj(static.to(x.dtype))
+
         # input static must be 2d.
         # if x is 5d (B, C, T, H, W), we broadcast static over the time dimension
         if static.dim() == 4 and x.dim() == 5:
             static = static.unsqueeze(2).expand(-1, -1, x.shape[2], -1, -1)
 
-        return x + self.proj(static.to(x.dtype))
+        return x + static
 
 
 class UNetBase(UModelBase):
