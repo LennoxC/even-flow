@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 @dataclass(kw_only=True)
 class Reshape3DConfig:
@@ -29,7 +29,7 @@ class FrameWiseConfig:
     The layer within will be applied to each frame of a 5D tensor.
     """
     layer: Any                       # a config for a 2D layer, e.g. PatchAttentionLayerConfig(dim=2, ...)
-    takes_time_emb: Any              
+    takes_time_emb: Optional[Any] = False  # if True, the layer takes a time embedding as an additional input, e.g. for attention layers              
 
 @dataclass(kw_only=True)
 class FixedBlurConfig:
