@@ -19,9 +19,13 @@ class DepthToSpace(nn.Module):
         return F.pixel_shuffle(x, self.f)
 
 class FrameWise(torch.nn.Module):
-    def __init__(self, module):
+    def __init__(self, module, **kwargs):
         super().__init__()
         self.module = module
+
+        # flag to indicate that the module takes a time embedding as an additional input, e.g. for attention layers
+        if "takes_time_emb" in kwargs and kwargs["takes_time_emb"]:
+            self.takes_time_emb = True
 
     def forward(self, x, *args):                                   # (B, C, T, H, W)
         # args are other inputs to the module, e.g. time embeddings to the attention layer
