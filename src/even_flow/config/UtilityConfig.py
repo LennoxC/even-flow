@@ -29,6 +29,7 @@ class FrameWiseConfig:
     The layer within will be applied to each frame of a 5D tensor.
     """
     layer: Any                       # a config for a 2D layer, e.g. PatchAttentionLayerConfig(dim=2, ...)
+    takes_time_emb: Any              
 
 @dataclass(kw_only=True)
 class FixedBlurConfig:

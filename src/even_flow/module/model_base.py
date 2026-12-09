@@ -182,7 +182,10 @@ class ModelBase(torch.nn.Module):
 
         if isinstance(layer_config, FrameWiseConfig):
             inner_layer = self._build_layer(layer_config.layer)
-            return FrameWise(inner_layer)
+            if getattr(layer_config, "takes_time_emb", False):
+                return FrameWise(inner_layer, takes_time_emb=True)
+            else:
+                return FrameWise(inner_layer)
 
         raise ValueError(f"Unknown layer config type: {layer_config}")
         return None

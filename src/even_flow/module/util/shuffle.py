@@ -19,18 +19,32 @@ class DepthToSpace(nn.Module):
         return F.pixel_shuffle(x, self.f)
 
 class FrameWise(torch.nn.Module):
-    def __init__(self, module, **kwargs):
+    def __init__(self, module, takes_time_emb=False):
         super().__init__()
         self.module = module
+        self.takes_time_emb = takes_time_emb
 
-        # flag to indicate that the module takes a time embedding as an additional input, e.g. for attention layers
-        if "takes_time_emb" in kwargs and kwargs["takes_time_emb"]:
-            takes_time_emb = True
-
-    def forward(self, x, *args):                                   # (B, C, T, H, W)
-        # args are other inputs to the module, e.g. time embeddings to the attention layer
+    def forward(self, x, *args, **kwargs):
+        # x: (B, C, T, H, W)
         B, C, T, H, W = x.shape
-        y = self.module(x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W), *args)
+        x = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        if self.takes_time_emb and len(args) > 0:
+            emb = args[0]
+
+            if emb.shape[0] == B:
+                emb = emb.repeat_interleave(T, dim=0)
+            elif emb.shape[0] == 1:
+                emb = emb.expand(B * T, *emb.shape[1:])
+            elif emb.shape[0] != B * T:
+                raise ValueError(
+                    f"Unexpected embedding batch size {emb.shape[0]}; "
+                    f"expected 1, {B}, or {B*T}"
+                )
+
+            args = (emb, *args[1:])
+
+        y = self.module(x, *args, **kwargs)
+
         return y.reshape(B, T, *y.shape[1:]).permute(0, 2, 1, 3, 4)
 
 class FixedBlur(torch.nn.Module):
