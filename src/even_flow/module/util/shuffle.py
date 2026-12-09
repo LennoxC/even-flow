@@ -23,9 +23,10 @@ class FrameWise(torch.nn.Module):
         super().__init__()
         self.module = module
 
-    def forward(self, x):                                   # (B, C, T, H, W)
+    def forward(self, x, *args):                                   # (B, C, T, H, W)
+        # args are other inputs to the module, e.g. time embeddings to the attention layer
         B, C, T, H, W = x.shape
-        y = self.module(x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W))
+        y = self.module(x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W), *args)
         return y.reshape(B, T, *y.shape[1:]).permute(0, 2, 1, 3, 4)
 
 class FixedBlur(torch.nn.Module):
