@@ -16,8 +16,7 @@ class FLAIRSampler:
         return 1 - t
 
     def distance(self, x_decoded, g, m):
-        #c = x_decoded.shape[1] # number of channels
-        #guidance, mask = g[:c], m[:c].bool()
+        x_decoded = x_decoded[:, :m.shape[1]]
         diff = torch.where(m.bool(), x_decoded - g, torch.zeros_like(x_decoded))
         return torch.sqrt(torch.sum(diff ** 2))
 

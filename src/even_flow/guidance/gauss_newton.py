@@ -87,7 +87,11 @@ class GaussNewtonSampler:
             dec = self.p.decode(x)
             if A is not None:
                 dec = A(dec)
-            return dec[:, :C].flatten()[obs_idx]
+            dec = dec[:, :C]
+            if dec.shape != m.shape:
+                raise ValueError(f"Decoded {tuple(dec.shape)} != mask {tuple(m.shape)} "
+                                "(batch_size, T, H, W must all match)")
+            return dec.flatten()[obs_idx]
 
         def compute_var(r, s2):
             var = var0 * (1 + kappa * s2.sqrt().pow(2) / (1 - s2.sqrt()).clamp_min(0.1))

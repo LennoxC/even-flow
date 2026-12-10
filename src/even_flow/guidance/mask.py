@@ -28,80 +28,74 @@ import torch
 # --------------------------------------------------------------------------- #
 @dataclass
 class MaskResult:
-    guidance: np.ndarray            # (..., Cg, H, W) ground truth (or obs values), guidance channels only
-    guidance_masked: np.ndarray     # (..., C_all, H, W) NaN wherever unobserved
-    mask: np.ndarray                # (..., Cg, H, W) float32 {0, 1}, guidance channels only
-    guidance_temporal: np.ndarray   # (..., C_all, H, W) full unmasked copy
-    mask_temporal: np.ndarray       # (..., C_all, H, W) float32 {0, 1}, all channels
+    guidance: np.ndarray            # (..., Cg, *S)
+    guidance_masked: np.ndarray     # (..., C_all, *S)  NaN where unobserved
+    mask: np.ndarray                # (..., Cg, *S)     float32 {0,1}
+    guidance_temporal: np.ndarray   # (..., C_all, *S)
+    mask_temporal: np.ndarray       # (..., C_all, *S)
     n_guidance_channels: int = 3
+    spatial_ndim: int = 2           # 2 -> S=(H,W), 3 -> S=(T,H,W). Leading batch axis optional.
+
+    @property
+    def is_batched(self) -> bool:
+        return self.mask.ndim == self.spatial_ndim + 2
 
     @property
     def n_obs(self) -> int:
-        """Number of scalar observations the sampler will see."""
         return int(self.mask.sum())
 
     @property
     def batch_size(self) -> int:
-        return self.mask.shape[0] if self.mask.ndim == 4 else 1
+        return self.mask.shape[0] if self.is_batched else 1
 
     @property
     def n_obs_per_element(self) -> List[int]:
-        m = self.mask if self.mask.ndim == 4 else self.mask[None]
+        m = self.mask if self.is_batched else self.mask[None]
         return [int(x) for x in m.reshape(m.shape[0], -1).sum(1)]
 
     @classmethod
     def stack(cls, results: Sequence["MaskResult"]) -> "MaskResult":
-        """Concatenate results along the batch axis. Elements may come from different mask types
-        (and different guidance fields); each result may itself be unbatched (C,H,W) or batched (B,C,H,W)."""
         if len({r.n_guidance_channels for r in results}) != 1:
             raise ValueError("All results must use the same n_guidance_channels")
-        if len({r.guidance_masked.shape[-3:] for r in results}) != 1:
+        if len({r.spatial_ndim for r in results}) != 1:
+            raise ValueError("Cannot stack 2D and 3D results")
+        nd = results[0].spatial_ndim
+        if len({r.guidance_masked.shape[-(nd + 1):] for r in results}) != 1:
             raise ValueError(
-                "Results differ in (channels, H, W): " + str([r.guidance_masked.shape[-3:] for r in results])
-                + ". Slice the guidance to the same channel count (e.g. guidance[:3]) before masking, "
-                  "or build ManualMask with n_channels matching the others.")
+                "Results differ in (channels, *spatial): "
+                + str([r.guidance_masked.shape[-(nd + 1):] for r in results])
+                + ". Slice the guidance to the same channel count before masking, "
+                  "or build ManualMask with matching n_channels/shape.")
 
         def cat(name):
-            return np.concatenate([getattr(r, name) if getattr(r, name).ndim == 4 else getattr(r, name)[None]
-                                   for r in results], axis=0)
+            return np.concatenate(
+                [getattr(r, name) if r.is_batched else getattr(r, name)[None] for r in results], axis=0)
 
         return cls(guidance=cat("guidance"), guidance_masked=cat("guidance_masked"), mask=cat("mask"),
                    guidance_temporal=cat("guidance_temporal"), mask_temporal=cat("mask_temporal"),
-                   n_guidance_channels=results[0].n_guidance_channels)
+                   n_guidance_channels=results[0].n_guidance_channels, spatial_ndim=nd)
 
     @classmethod
-    def from_boolean_mask(cls, guidance, mask, n_guidance_channels: int = 3) -> "MaskResult":
-        """guidance and mask share shape (..., C_all, H, W); mask is boolean."""
+    def from_boolean_mask(cls, guidance, mask, n_guidance_channels: int = 3,
+                          spatial_ndim: int = 2) -> "MaskResult":
+        """guidance and mask share shape (..., C_all, *S) with len(S) == spatial_ndim."""
         guidance = np.asarray(guidance, dtype=np.float32)
         mask = np.asarray(mask, dtype=bool)
         if guidance.shape != mask.shape:
             raise ValueError(f"guidance {guidance.shape} and mask {mask.shape} must match")
+        if guidance.ndim not in (spatial_ndim + 1, spatial_ndim + 2):
+            raise ValueError(f"Expected (B,)C,{spatial_ndim} spatial dims; got shape {guidance.shape}")
         n = n_guidance_channels
+        ch = (Ellipsis, slice(0, n)) + (slice(None),) * spatial_ndim   # channel-axis slice, any rank
         mask_f = mask.astype(np.float32)
-        # np.where (not `== 0`) so genuinely observed zeros are kept as observations
         guidance_masked = np.where(mask, guidance, np.nan).astype(np.float32)
-        return cls(
-            guidance=guidance[..., :n, :, :],
-            guidance_masked=guidance_masked,
-            mask=mask_f[..., :n, :, :],
-            guidance_temporal=guidance.copy(),
-            mask_temporal=mask_f.copy(),
-            n_guidance_channels=n,
-        )
+        return cls(guidance=guidance[ch], guidance_masked=guidance_masked, mask=mask_f[ch],
+                   guidance_temporal=guidance.copy(), mask_temporal=mask_f.copy(),
+                   n_guidance_channels=n, spatial_ndim=spatial_ndim)
 
-    def as_legacy_tuple(self):
-        """(guidance, guidance_masked, mask, guidance_temporal, mask_temporal)."""
-        return (self.guidance, self.guidance_masked, self.mask,
-                self.guidance_temporal, self.mask_temporal)
-
-    def inference_kwargs(self, device=None) -> Dict[str, object]:
-        """Kwargs for GaussNewtonSampler.inference. Adds a batch dim to unbatched (C,H,W) data,
-        so that `C = np.shape(mask)[1]` in the sampler is always the channel count.
- 
-        device=None: numpy arrays (samplers that call torch.as_tensor(..., device=...) move them themselves).
-        device=...:  float32 torch tensors on that device (NaNs preserved in guidance_masked)."""
+    def inference_kwargs(self, device=None):
         g, m = self.guidance_masked, self.mask
-        if m.ndim == 3:
+        if not self.is_batched:
             g, m = g[None], m[None]
         if device is not None:
             g = torch.as_tensor(g, dtype=torch.float32, device=device)
@@ -127,42 +121,42 @@ class Mask(ABC):
     def _sample(self, shape: Tuple[int, int, int], rng: np.random.Generator) -> np.ndarray:
         """Return a boolean (C, H, W) array over all channels."""
 
-    def generate(self, shape: Tuple[int, int, int], rng: Optional[np.random.Generator] = None) -> np.ndarray:
-        if len(shape) != 3:
-            raise ValueError(f"Expected (C, H, W) shape, got {shape}")
+    def generate(self, shape, rng=None):
+        if len(shape) not in (3, 4):
+            raise ValueError(f"Expected (C, H, W) or (C, T, H, W), got {shape}")
         if rng is None:
             rng = np.random.default_rng(self.seed)
         m = self._sample(tuple(shape), rng)
         if self.channels is not None:
             keep = np.zeros(shape[0], dtype=bool)
             keep[list(self.channels)] = True
-            m = m & keep[:, None, None]
+            m = m & keep.reshape(-1, *([1] * (len(shape) - 1)))
         return m
 
-    def apply(self, guidance: np.ndarray, n_guidance_channels: int = 3,
-              rng: Optional[np.random.Generator] = None) -> MaskResult:
+    def apply(self, guidance, n_guidance_channels=3, rng=None) -> MaskResult:
+        """Unbatched: (C,H,W) -> 2D, (C,T,H,W) -> 3D. (A (B,C,H,W) array would be read as 3D; use apply_batch.)"""
         guidance = np.asarray(guidance)
-        if guidance.ndim != 3:
-            raise ValueError(f"guidance must be (C, H, W), got {guidance.shape}")
+        if guidance.ndim not in (3, 4):
+            raise ValueError(f"guidance must be (C,H,W) or (C,T,H,W), got {guidance.shape}")
         m = self.generate(guidance.shape, rng)
-        res = MaskResult.from_boolean_mask(guidance, m, n_guidance_channels)
+        res = MaskResult.from_boolean_mask(guidance, m, n_guidance_channels, spatial_ndim=guidance.ndim - 1)
         if res.n_obs == 0:
             raise ValueError("Mask selected no observations in the guidance channels.")
         return res
 
-    def apply_batch(self, guidance: np.ndarray, batch_size: Optional[int] = None,
-                    n_guidance_channels: int = 3, rng: Optional[np.random.Generator] = None) -> MaskResult:
-        """Batched version of apply. guidance is (C,H,W) (shared across the batch, needs batch_size)
-        or (B,C,H,W) (one field per element). Stochastic masks draw independently per element."""
+    def apply_batch(self, guidance, batch_size=None, n_guidance_channels=3, rng=None,
+                    spatial_ndim: int = 2) -> MaskResult:
+        """spatial_ndim is required to disambiguate rank-4 input: (B,C,H,W) vs (C,T,H,W)."""
         guidance = np.asarray(guidance)
-        if guidance.ndim == 3:
+        sample_ndim = spatial_ndim + 1
+        if guidance.ndim == sample_ndim:
             if batch_size is None:
-                raise ValueError("batch_size is required when guidance is (C, H, W)")
+                raise ValueError("batch_size is required for unbatched guidance")
             guidance = np.broadcast_to(guidance, (batch_size, *guidance.shape))
-        elif guidance.ndim != 4 or (batch_size is not None and batch_size != guidance.shape[0]):
-            raise ValueError(f"guidance {guidance.shape} incompatible with batch_size={batch_size}")
+        elif guidance.ndim != sample_ndim + 1 or (batch_size is not None and batch_size != guidance.shape[0]):
+            raise ValueError(f"guidance {guidance.shape} incompatible with spatial_ndim={spatial_ndim}, batch_size={batch_size}")
         if rng is None:
-            rng = np.random.default_rng(self.seed)   # one generator, advanced across the batch
+            rng = np.random.default_rng(self.seed)
         return MaskResult.stack([self.apply(g, n_guidance_channels, rng) for g in guidance])
 
     __call__ = apply
@@ -172,46 +166,64 @@ class Mask(ABC):
 
 
 class GridMask(Mask):
-    """Regular grid: every `keep`-th pixel (int or (step_y, step_x)), starting at `offset` (y, x)."""
+    """Every `keep`-th pixel. keep/offset: int or one entry per spatial axis.
+    2D: (y, x). 3D: (t, y, x). An int applies to the *spatial* axes only, so in 3D every frame
+    is observed; pass e.g. keep=(4, 10, 10) to also subsample in time."""
 
-    def __init__(self, keep: Union[int, Tuple[int, int]], offset: Tuple[int, int] = (0, 0), **kw):
+    def __init__(self, keep, offset=0, **kw):
         super().__init__(**kw)
-        self.step = (keep, keep) if isinstance(keep, int) else tuple(keep)
-        self.offset = tuple(offset)
-        if min(self.step) < 1:
-            raise ValueError("keep must be >= 1")
+        self.keep, self.offset = keep, offset
+
+    @staticmethod
+    def _expand(v, nd, fill):
+        if isinstance(v, int):
+            return (fill,) * (nd - 2) + (v, v)      # time axis (if any) gets `fill`
+        v = tuple(v)
+        if len(v) != nd:
+            raise ValueError(f"Expected {nd} entries (one per spatial axis), got {v}")
+        return v
 
     def _sample(self, shape, rng):
+        nd = len(shape) - 1
+        step, off = self._expand(self.keep, nd, 1), self._expand(self.offset, nd, 0)
+        if min(step) < 1:
+            raise ValueError("keep must be >= 1")
         m = np.zeros(shape, dtype=bool)
-        (sy, sx), (oy, ox) = self.step, self.offset
-        m[:, oy::sy, ox::sx] = True
+        m[(slice(None),) + tuple(slice(o, None, s) for o, s in zip(off, step))] = True
         return m
 
 
 class RandomMask(Mask):
-    """Random pixels. Give exactly one of `n_points` (per channel) or `fraction` of the H*W pixels.
+    """n_points (per channel) or fraction of the pixels.
 
-    shared_across_channels=False: each channel gets independent locations (matches the old build_random_mask).
-    shared_across_channels=True:  all channels are observed at the same locations (like a real station).
-    """
+    shared_across_channels: same locations for all channels.
+    shared_across_time (3D only): draw (y,x) locations once and observe them at every frame,
+        i.e. stations. n_points / fraction then refer to the H*W grid, so n_obs = n_points*T per channel.
+        If False, points are drawn uniformly over T*H*W (independent space-time samples)."""
 
-    def __init__(self, n_points: Optional[int] = None, fraction: Optional[float] = None,
-                 shared_across_channels: bool = False, **kw):
+    def __init__(self, n_points=None, fraction=None, shared_across_channels=False,
+                 shared_across_time=False, **kw):
         super().__init__(**kw)
         if (n_points is None) == (fraction is None):
             raise ValueError("Specify exactly one of n_points or fraction")
-        self.n_points, self.fraction, self.shared = n_points, fraction, shared_across_channels
+        self.n_points, self.fraction = n_points, fraction
+        self.shared, self.shared_time = shared_across_channels, shared_across_time
 
     def _sample(self, shape, rng):
-        C, H, W = shape
-        n = self.n_points if self.n_points is not None else int(round(self.fraction * H * W))
-        if not 1 <= n <= H * W:
-            raise ValueError(f"Cannot draw {n} points from {H * W} pixels")
+        C, *spatial = shape
+        if self.shared_time and len(spatial) != 3:
+            raise ValueError("shared_across_time requires (C, T, H, W) data")
+        draw_shape = tuple(spatial[1:]) if self.shared_time else tuple(spatial)
+        N = int(np.prod(draw_shape))
+        n = self.n_points if self.n_points is not None else int(round(self.fraction * N))
+        if not 1 <= n <= N:
+            raise ValueError(f"Cannot draw {n} points from {N} pixels")
 
         def draw():
-            flat = np.zeros(H * W, dtype=bool)
-            flat[rng.choice(H * W, size=n, replace=False)] = True
-            return flat.reshape(H, W)
+            flat = np.zeros(N, dtype=bool)
+            flat[rng.choice(N, size=n, replace=False)] = True
+            f = flat.reshape(draw_shape)
+            return np.broadcast_to(f, spatial) if self.shared_time else f   # (T,H,W) via broadcast
 
         if self.shared:
             return np.broadcast_to(draw(), shape).copy()
@@ -237,15 +249,12 @@ class UnionMask(Mask):
 # --------------------------------------------------------------------------- #
 @dataclass
 class Observation:
-    """One station. pos = (x, y) = (column, row). values: one per channel in physical units, None = unobserved."""
+    """One station. pos=(x, y). values: one per channel, None = unobserved.
+    3D only: `t` = frame index, list of indices, or None (= all frames). Each channel value may be
+    a scalar (broadcast to all selected frames) or a 1D array aligned with `t`; NaN entries = missing."""
     pos: Tuple[int, int]
-    values: Sequence[Optional[float]] = field(default_factory=list)
-
-    @classmethod
-    def from_tuple(cls, ob) -> "Observation":
-        """Legacy form: (pos, temp_C, u, v[, mag])."""
-        pos, *values = ob
-        return cls(tuple(pos), list(values))
+    values: Sequence = field(default_factory=list)
+    t: Union[None, int, Sequence[int]] = None
 
 
 class ManualMask:
@@ -278,9 +287,12 @@ class ManualMask:
         return [x if isinstance(x, Observation) else Observation.from_tuple(x) for x in items]
 
     def build(self) -> MaskResult:
-        H, W = self.shape
+        nd = len(self.shape)
+        if nd not in (2, 3):
+            raise ValueError("shape must be (H, W) or (T, H, W)")
+        H, W = self.shape[-2:]
         B = len(self.observations)
-        mask = np.zeros((B, self.n_channels, H, W), dtype=bool)
+        mask = np.zeros((B, self.n_channels, *self.shape), dtype=bool)
         guidance = np.zeros(mask.shape, dtype=np.float32)
 
         for b, stations in enumerate(self.observations):
@@ -288,19 +300,36 @@ class ManualMask:
                 x, y = ob.pos
                 if not (0 <= x < W and 0 <= y < H):
                     raise ValueError(f"Position {ob.pos} outside grid {(W, H)} (pos is (x, y))")
+                if nd == 3:
+                    T = self.shape[0]
+                    ts = np.arange(T) if ob.t is None else np.atleast_1d(np.asarray(ob.t, dtype=int))
+                    if ts.min() < 0 or ts.max() >= T:
+                        raise ValueError(f"Frame index out of range [0, {T}) for station {ob.pos}")
+                elif ob.t is not None:
+                    raise ValueError("Observation.t given but ManualMask shape is 2D")
+
                 vals = (list(ob.values) + [None] * self.n_channels)[: self.n_channels]
                 for c, v in enumerate(vals):
                     if v is None:
                         continue
+                    v = np.asarray(v, dtype=np.float64)
                     if c == 0 and self.celsius:
                         v = v + 273.15
                     if self.norm_params is not None:
                         p = self.norm_params[self.channel_names[c]]
                         v = (v - p["mean"]) / p["std"]
-                    guidance[b, c, y, x] = v
-                    mask[b, c, y, x] = True
+                    if nd == 2:
+                        if v.ndim != 0:
+                            raise ValueError("2D observations take scalar values")
+                        guidance[b, c, y, x] = v
+                        mask[b, c, y, x] = True
+                    else:
+                        v = np.broadcast_to(v, ts.shape)       # scalar or len(ts) series
+                        ok = ~np.isnan(v)                      # NaN = missing at that frame
+                        guidance[b, c, ts[ok], y, x] = v[ok]
+                        mask[b, c, ts[ok], y, x] = True
 
-        res = MaskResult.from_boolean_mask(guidance, mask, self.n_channels)
+        res = MaskResult.from_boolean_mask(guidance, mask, self.n_channels, spatial_ndim=nd)
         if res.n_obs == 0:
             raise ValueError("No observations were provided.")
         return res
