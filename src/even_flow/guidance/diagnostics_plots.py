@@ -1,6 +1,10 @@
 """
 Plotting helpers for GaussNewtonSampler diagnostics (records from DiagnosticsStore, or plain dicts).
 
+Channel names: call `set_channel_names(problem)` once (uses problem.var_idx_map), or pass
+`channel_names=` to any function as the problem, an {idx: name} dict, or a list. All maps use
+origin="lower", so y=0 is the bottom row; terrain must be indexed [y, x] the same way.
+
 Per-record (one `store[i]`):
     plot_influence(item, terrain)           footprint of each diagnosed observation: channels x time
     plot_update(item, terrain)              decoded update dx (post-GN minus pre-GN): channels x time (+ mean over t)
@@ -27,7 +31,7 @@ import numpy as np
 from matplotlib.colors import LogNorm, Normalize
 
 __all__ = ["plot_influence", "plot_update", "plot_observation_map", "plot_record", "summarize",
-           "plot_convergence", "plot_assimilation"]
+           "plot_convergence", "plot_assimilation", "set_channel_names"]
 
 _ASSIM_KEYS = ("obs_target", "obs_before", "obs_after")
 
@@ -35,7 +39,32 @@ _ASSIM_KEYS = ("obs_target", "obs_before", "obs_after")
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+_DEFAULT_CHANNEL_NAMES = None
+
+
+def _resolve_names(spec):
+    """None | sequence of names | {idx: name} | object with .var_idx_map  ->  list ordered by channel index."""
+    if spec is None:
+        return None
+    m = getattr(spec, "var_idx_map", spec if isinstance(spec, dict) else None)
+    if m is not None:
+        out = [f"ch{i}" for i in range(max(int(k) for k in m) + 1)]
+        for idx, name in m.items():
+            out[int(idx)] = str(name)
+        return out
+    return list(spec)
+
+
+def set_channel_names(spec):
+    """Set the default channel names for every plot, e.g. set_channel_names(problem).
+    Accepts the problem (uses problem.var_idx_map), an {idx: name} dict, or a list of names."""
+    global _DEFAULT_CHANNEL_NAMES
+    _DEFAULT_CHANNEL_NAMES = _resolve_names(spec)
+
+
 def _labels(n, labels, prefix):
+    if prefix == "ch":      # channel labels: explicit argument > set_channel_names default > "ch{i}"
+        labels = _resolve_names(labels) if labels is not None else _DEFAULT_CHANNEL_NAMES
     out = [] if labels is None else list(labels)[:n]
     return out + [f"{prefix}{i}" for i in range(len(out), n)]
 
@@ -231,7 +260,8 @@ def plot_influence(item, terrain=None, channel_names=None, time_labels=None, *, 
                 ax = axs[c, t]
                 _bare(ax)
                 if live:
-                    im = ax.imshow(np.clip(ds[t], vmax * 1e-3, None) if log else ds[t], origin="lower", norm=norm, cmap=cmap)
+                    im = ax.imshow(np.clip(ds[t], vmax * 1e-3, None) if log else ds[t], norm=norm, cmap=cmap,
+                                   origin="lower")
                     ax.set_autoscale_on(False)
                     _contour(ax, grid)
                     ax.plot(px, py, "*", ms=9, mfc="w", mec="k", mew=0.8)
@@ -279,7 +309,7 @@ def plot_update(item, terrain=None, channel_names=None, time_labels=None, *, mem
             ax = axs[c, tt]
             _bare(ax)
             if live:
-                im = ax.imshow(panels[tt], origin="lower", cmap=cmap, vmin=-vmax, vmax=vmax)
+                im = ax.imshow(panels[tt], cmap=cmap, vmin=-vmax, vmax=vmax, origin="lower")
                 ax.set_autoscale_on(False)
                 _contour(ax, grid, color="k")
                 for j, b, c0, t0, y0, x0 in marks:
@@ -314,12 +344,12 @@ def plot_observation_map(item, terrain=None, channel_names=None, *, member=0, po
 
     h, w = grid.shape
     if grid.terrain is not None:
-        im = ax.imshow(grid.terrain, origin="lower", cmap="gist_earth")
+        im = ax.imshow(grid.terrain, cmap="gist_earth", origin="lower")
         fig.colorbar(im, ax=ax, shrink=0.7, pad=0.01, label="terrain")
     else:
         ax.set_facecolor("0.92")
         ax.set_xlim(-0.5, w - 0.5)
-        ax.set_ylim(h - 0.5, -0.5)
+        ax.set_ylim(-0.5, h - 0.5)
         ax.set_aspect("equal")
     ax.set_autoscale_on(False)
 

@@ -239,6 +239,7 @@ class GaussNewtonSampler:
                 raise ValueError(f"diag_obs must be indices in [0, {n_obs})")
             # (batch member, channel, *spatial) of each diagnosed observation
             diag_pos = [tuple(int(v) for v in torch.unravel_index(obs_idx[j], m.shape)) for j in diag_obs]
+            obs_all_pos = torch.stack(torch.unravel_index(obs_idx, m.shape), dim=1).cpu()  # (n_obs, ndim)
 
         # Open the sink only after all validation above, so a bad argument can't leak a writer thread.
         sink, own_sink = None, False
@@ -286,6 +287,11 @@ class GaussNewtonSampler:
                     footprint.append(pool(resp[pos[0]].abs()).cpu())   # pool, then host
                     del dec_p, resp
                 del g_
+            
+            obs_all_pos = torch.stack(torch.unravel_index(obs_idx, m.shape), dim=1).cpu()  # (n_obs, ndim)
+
+            y_before = y.detach().cpu()
+
             del y                                   # drop any remaining graph reference
 
             with torch.no_grad():
@@ -293,6 +299,9 @@ class GaussNewtonSampler:
                 ddec = in_space(dec1) - ref
                 r_after = y_target - predict(dec1).flatten()[obs_idx]
                 rms = lambda a: a.pow(2).mean(dim=[0] + list(range(2, a.ndim))).sqrt()
+                # in diagnose(), in the final no_grad block
+                y_after = predict(dec1).flatten()[obs_idx]
+                r_after = y_target - y_after
                 rec = {
                     "iteration": (i, k), "step": step, "s": float(s), "space": diag_space,
                     "obs_index": list(diag_obs),
@@ -304,7 +313,13 @@ class GaussNewtonSampler:
                     "dx_latent_rms": rms(dx).cpu(),                       # (Cz,)
                     "resid_norm_before": r.norm().item(),
                     "resid_norm_after": r_after.norm().item(),
+                    # add to the returned dict
+                    "obs_target": y_target.cpu(),
+                    "obs_before": y_before,
+                    "obs_after": y_after.cpu(),
+                    "obs_all_pos": obs_all_pos,
                 }
+            
             del ref, dec1, ddec, r_after, xg
             if diag_empty_cache and xt.is_cuda:
                 torch.cuda.empty_cache()
