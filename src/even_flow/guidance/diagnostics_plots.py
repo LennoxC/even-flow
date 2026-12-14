@@ -231,7 +231,7 @@ def plot_influence(item, terrain=None, channel_names=None, time_labels=None, *, 
                 ax = axs[c, t]
                 _bare(ax)
                 if live:
-                    im = ax.imshow(np.clip(ds[t], vmax * 1e-3, None) if log else ds[t], norm=norm, cmap=cmap)
+                    im = ax.imshow(np.clip(ds[t], vmax * 1e-3, None) if log else ds[t], origin="lower", norm=norm, cmap=cmap)
                     ax.set_autoscale_on(False)
                     _contour(ax, grid)
                     ax.plot(px, py, "*", ms=9, mfc="w", mec="k", mew=0.8)
@@ -279,7 +279,7 @@ def plot_update(item, terrain=None, channel_names=None, time_labels=None, *, mem
             ax = axs[c, tt]
             _bare(ax)
             if live:
-                im = ax.imshow(panels[tt], cmap=cmap, vmin=-vmax, vmax=vmax)
+                im = ax.imshow(panels[tt], origin="lower", cmap=cmap, vmin=-vmax, vmax=vmax)
                 ax.set_autoscale_on(False)
                 _contour(ax, grid, color="k")
                 for j, b, c0, t0, y0, x0 in marks:
@@ -314,7 +314,7 @@ def plot_observation_map(item, terrain=None, channel_names=None, *, member=0, po
 
     h, w = grid.shape
     if grid.terrain is not None:
-        im = ax.imshow(grid.terrain, cmap="gist_earth")
+        im = ax.imshow(grid.terrain, origin="lower", cmap="gist_earth")
         fig.colorbar(im, ax=ax, shrink=0.7, pad=0.01, label="terrain")
     else:
         ax.set_facecolor("0.92")
