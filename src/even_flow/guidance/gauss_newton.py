@@ -226,7 +226,10 @@ class GaussNewtonSampler:
             diag_pos = [tuple(int(v) for v in torch.unravel_index(obs_idx[j], m.shape)) for j in diag_obs]
 
         def in_space(dec):
-            return self.p.denorm_data(dec) if diag_space == "physical" else dec
+            if diag_space == "physical":
+                out = torch.as_tensor(self.p.denorm_data(dec))
+                return out.to(device=dec.device, dtype=dec.dtype)
+            return dec
 
         def pool(x):  # (..., H, W) -> avg-pooled by diag_pool over the last two dims
             if diag_pool <= 1:
