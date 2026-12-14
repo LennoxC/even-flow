@@ -1,7 +1,8 @@
-import torch
 import numpy as np
 from typing import List, Literal, Optional, Union, Sequence
+from pathlib import Path
 
+import torch
 from torch.func import jvp
 import torch.nn.functional as F
 from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -9,6 +10,7 @@ from torch.nn.attention import sdpa_kernel, SDPBackend
 from even_flow.guidance.problem import GuidanceProblem
 from even_flow.guidance.operator import as_operator
 from even_flow.guidance._common import initial_state, package_outputs, schedule_steps
+from even_flow.guidance.diagnostics_store import DiagnosticsStore
 
 
 class GaussNewtonSampler:
@@ -70,7 +72,9 @@ class GaussNewtonSampler:
                   diag_obs: Optional[Sequence[int]] = None,
                   diag_max_obs: int = 3,
                   diag_space: Literal["normalized", "physical"] = "normalized",
-                  diag_pool: int = 1,):
+                  diag_pool: int = 1,
+                  diagnostics_sink: Optional[Union[DiagnosticsStore, str, Path]] = None,
+                  diag_empty_cache: bool = True,):
         """
         Performs inference using the Gauss-Newton method.
 
@@ -89,6 +93,17 @@ class GaussNewtonSampler:
         generator: torch.Generator for reproducible noise (must live on problem.device).
         returns: any of "z" (denormalised latent), "x" (decoded data), "y" (A applied to decoded data,
             in observation space, normalised-space input).
+        diagnostic_steps: executed-step indices (negative allowed) at which to record diagnostics.
+        diagnostics_sink: where diagnostics go when `diagnostic_steps` is set.
+            None            -> kept in memory, returned as a list of dicts in out["diagnostics"]
+                               (can exhaust RAM at full resolution).
+            str / Path      -> a new DiagnosticsStore is created there (mode="w", so the directory must
+                               not already hold a store), written in the background, then returned
+                               reopened read-only (lazy / memory-mapped) in out["diagnostics"].
+            DiagnosticsStore-> records are appended to it; it is flushed but left open for the caller
+                               to close, and returned as out["diagnostics"].
+        diag_empty_cache: call torch.cuda.empty_cache() after each diagnostic record to return the
+            temporary decoded fields to the driver (small sync cost, only on diagnosed iterations).
         """
         B = batch_size
         dev = self.p.device
@@ -209,7 +224,7 @@ class GaussNewtonSampler:
         step_fn = gn_inv if solve_method == "inv" else gn
 
         # ---- diagnostics (decoded space) -------------------------------------------------
-        diagnostics = []
+        diagnostics = []          # only used when no sink is given
         diag_steps = None
         if diagnostic_steps is not None:
             n_run = len(schedule_steps(num_steps, strength))
@@ -225,6 +240,12 @@ class GaussNewtonSampler:
             # (batch member, channel, *spatial) of each diagnosed observation
             diag_pos = [tuple(int(v) for v in torch.unravel_index(obs_idx[j], m.shape)) for j in diag_obs]
 
+        # Open the sink only after all validation above, so a bad argument can't leak a writer thread.
+        sink, own_sink = None, False
+        if diag_steps is not None and diagnostics_sink is not None:
+            own_sink = isinstance(diagnostics_sink, (str, Path))
+            sink = DiagnosticsStore(diagnostics_sink, mode="w") if own_sink else diagnostics_sink
+
         def in_space(dec):
             if diag_space == "physical":
                 out = torch.as_tensor(self.p.denorm_data(dec))
@@ -239,75 +260,106 @@ class GaussNewtonSampler:
             return y.reshape(*lead, *y.shape[-2:])
 
         def diagnose(i, k, step, s, xt, t, dx, r):
+            """GPU-lean: at most ~2 decoded fields live on the GPU at once, every large result is
+            pooled and moved to host immediately, and the autograd graph is freed on the last
+            observation. Returns a dict of host tensors / python scalars."""
             with torch.enable_grad():
                 xg = xt.detach().requires_grad_(True)
                 dec0 = self.p.decode(self.p.x1(xg, t))
                 y = predict(dec0).flatten()[obs_idx]
-            dec0 = dec0.detach()
+            with torch.no_grad():
+                ref = in_space(dec0.detach())       # reference field, computed once and reused
+            del dec0                                # the graph (via y) keeps what backward needs
 
             grad_norm, footprint = [], []
-            for j, pos in zip(diag_obs, diag_pos):
-                (g,) = torch.autograd.grad(y[j], xg, retain_graph=True)
-                gnorm = g.norm()
-                grad_norm.append(gnorm.item())
+            n_diag = len(diag_obs)
+            for n, (j, pos) in enumerate(zip(diag_obs, diag_pos)):
+                # last observation: don't retain the graph, so its activations are freed right away
+                (g_,) = torch.autograd.grad(y[j], xg, retain_graph=(n < n_diag - 1))
+                gnorm = g_.norm()
+                grad_norm.append(gnorm)             # stays on device; one sync after the loop
                 with torch.no_grad():
                     delta = fd_eps * xg.detach().norm()
-                    dec_p = self.p.decode(self.p.x1(xg.detach() + delta * g / (gnorm + 1e-12), t))
+                    dec_p = self.p.decode(self.p.x1(xg.detach() + delta * g_ / (gnorm + 1e-12), t))
                     # decoded-field change per unit change of observation j, member b only
-                    resp = (in_space(dec_p) - in_space(dec0)) / (delta * gnorm + 1e-12)
-                    footprint.append(pool(resp[pos[0]].abs()))
+                    resp = (in_space(dec_p) - ref) / (delta * gnorm + 1e-12)
+                    footprint.append(pool(resp[pos[0]].abs()).cpu())   # pool, then host
+                    del dec_p, resp
+                del g_
+            del y                                   # drop any remaining graph reference
 
             with torch.no_grad():
                 dec1 = self.p.decode(self.p.x1(xt.detach() + dx, t))
-                ddec = in_space(dec1) - in_space(dec0)                      # (B, C, [T], H, W), signed
+                ddec = in_space(dec1) - ref
                 r_after = y_target - predict(dec1).flatten()[obs_idx]
                 rms = lambda a: a.pow(2).mean(dim=[0] + list(range(2, a.ndim))).sqrt()
+                rec = {
+                    "iteration": (i, k), "step": step, "s": float(s), "space": diag_space,
+                    "obs_index": list(diag_obs),
+                    "obs_pos": diag_pos,                                  # (b, channel, [t], y, x)
+                    "obs_grad_norm": torch.stack(grad_norm).cpu(),        # ||dy_j/dxt|| in latent space, (n_diag,)
+                    "obs_footprint": torch.stack(footprint),              # (n_diag, C, [T], H', W'), abs (host)
+                    "dx_decoded": pool(ddec).cpu(),                       # (B, C, [T], H', W'), signed
+                    "dx_decoded_rms": rms(ddec).cpu(),                    # (C,), unpooled
+                    "dx_latent_rms": rms(dx).cpu(),                       # (Cz,)
+                    "resid_norm_before": r.norm().item(),
+                    "resid_norm_after": r_after.norm().item(),
+                }
+            del ref, dec1, ddec, r_after, xg
+            if diag_empty_cache and xt.is_cuda:
+                torch.cuda.empty_cache()
+            return rec
 
-            return {
-                "iteration": (i, k), "step": step, "s": float(s), "space": diag_space,
-                "obs_index": list(diag_obs),
-                "obs_pos": diag_pos,                                  # (b, channel, [t], y, x)
-                "obs_grad_norm": torch.tensor(grad_norm),             # ||dy_j/dxt|| in latent space, (n_diag,)
-                "obs_footprint": torch.stack(footprint).cpu(),        # (n_diag, C, [T], H', W'), abs
-                "dx_decoded": pool(ddec).cpu(),                       # (B, C, [T], H', W'), signed
-                "dx_decoded_rms": rms(ddec).cpu(),                    # (C,), unpooled
-                "dx_latent_rms": rms(dx).cpu(),                       # (Cz,)
-                "resid_norm_before": r.norm().item(),
-                "resid_norm_after": r_after.norm().item(),
-            }
+        # ---- solve loop starts here ------------------------------------------------------
+        try:
+            # the actual iterative FLAIR/Gauss Newton loop (the first iteration re-noises mu_x to level s)
+            for i, step in enumerate(schedule_steps(num_steps, strength)):
+                s = torch.tensor([(step + 0.5) / num_steps], device=dev, dtype=torch.float32)
+                t = 1 - s
 
-        # ---- solve loop starts here
+                xt = t * mu_x + s * e_hat
+                s2 = prior_scale * s.pow(2)
+                n_it = final_gn_iters if step == 0 else gn_iters
 
-        # the actual iterative FLAIR/Gauss Newton loop (the first iteration re-noises mu_x to level s)
-        for i, step in enumerate(schedule_steps(num_steps, strength)):
-            s = torch.tensor([(step + 0.5) / num_steps], device=dev, dtype=torch.float32)
-            t = 1 - s
+                for k in range(n_it):
+                    dx, r = step_fn(xt, t, s2)
+                    if diag_steps is not None and i in diag_steps:
+                        rec = diagnose(i, k, step, s, xt, t, dx, r)
+                        if sink is not None:
+                            sink.append(rec)        # host copy is already made; disk write is async
+                        else:
+                            diagnostics.append(rec)
+                        del rec
+                    xt = xt.detach() + dx
 
-            xt = t * mu_x + s * e_hat
-            s2 = prior_scale * s.pow(2)
-            n_it = final_gn_iters if step == 0 else gn_iters
+                    if self.verbose:
+                        print(f"Step {i}.{k} s={s.item():.3f}  raw|r|={r.norm().item():.4f}  "
+                              f"whitened rms={(r / var0.sqrt()).pow(2).mean().sqrt().item():.3f}  "
+                              f"|dx|/|xt|={(dx.norm() / xt.norm()).item():.4f}")
 
-            for k in range(n_it):
-                dx, r = step_fn(xt, t, s2)
-                if diag_steps is not None and i in diag_steps:
-                    diagnostics.append(diagnose(i, k, step, s, xt, t, dx, r))
-                xt = xt.detach() + dx
+                with torch.no_grad():
+                    x1_hat = self.p.x1(xt, t)
+                    eps_hat = (xt - t * x1_hat) / s
+                    if eta > 0:
+                        noise = torch.randn(eps_hat.shape, device=eps_hat.device, generator=generator)
+                        eps_hat = (1 - eta ** 2) ** 0.5 * eps_hat + eta * noise
+                    mu_x = x1_hat
+                    e_hat = eps_hat
 
-                if self.verbose:
-                    print(f"Step {i}.{k} s={s.item():.3f}  raw|r|={r.norm().item():.4f}  "
-                          f"whitened rms={(r / var0.sqrt()).pow(2).mean().sqrt().item():.3f}  "
-                          f"|dx|/|xt|={(dx.norm() / xt.norm()).item():.4f}")
+            out = package_outputs(self.p, mu_x, returns, unnorm_solve, observe=predict)
 
-            with torch.no_grad():
-                x1_hat = self.p.x1(xt, t)
-                eps_hat = (xt - t * x1_hat) / s
-                if eta > 0:
-                    noise = torch.randn(eps_hat.shape, device=eps_hat.device, generator=generator)
-                    eps_hat = (1 - eta ** 2) ** 0.5 * eps_hat + eta * noise
-                mu_x = x1_hat
-                e_hat = eps_hat
-
-        out = package_outputs(self.p, mu_x, returns, unnorm_solve, observe=predict)
-        if diag_steps is not None:
-            out["diagnostics"] = diagnostics
-        return out
+            if diag_steps is not None:
+                if sink is not None:
+                    sink.flush()                    # all records on disk (re-raises writer errors)
+                    if own_sink:
+                        sink.close()
+                        out["diagnostics"] = DiagnosticsStore(diagnostics_sink)   # read-only, lazy
+                    else:
+                        out["diagnostics"] = sink   # caller owns it and closes it
+                else:
+                    out["diagnostics"] = diagnostics
+            return out
+        finally:
+            # if the solve (or a write) failed, don't leak the writer thread; close() is idempotent
+            if own_sink and sink is not None:
+                sink.close()
