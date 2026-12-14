@@ -149,6 +149,9 @@ class GaussNewtonSampler:
             with torch.enable_grad():
                 xg = xt.detach().requires_grad_(True)
                 y_pred = h(xg, t)
+                # backward graph, linear in u_dummy, built ONCE and reused for every J(v)
+                u_dummy = torch.zeros_like(y_pred, requires_grad=True)
+                (gx_dummy,) = torch.autograd.grad(y_pred, xg, grad_outputs=u_dummy, create_graph=True)
             y0 = y_pred.detach()
 
             def Jt(u):
@@ -156,9 +159,9 @@ class GaussNewtonSampler:
                 return gx.flatten()
 
             def J(v):
-                with torch.no_grad():
-                    eps = fd_eps * xg.norm() / (v.norm() + 1e-12)
-                    return (h(xg.detach() + eps * v.view_as(xg), t) - y0) / eps
+                (jv,) = torch.autograd.grad(gx_dummy, u_dummy, grad_outputs=v.view_as(xg),
+                                            retain_graph=True)
+                return jv
 
             with torch.no_grad():
                 r = y_target - y0
