@@ -2,7 +2,9 @@ import torch
 import numpy as np
 from typing import List, Literal, Optional, Union, Sequence
 
+from torch.func import jvp
 import torch.nn.functional as F
+from torch.nn.attention import sdpa_kernel, SDPBackend
 
 from even_flow.guidance.problem import GuidanceProblem
 from even_flow.guidance.operator import as_operator
@@ -27,7 +29,10 @@ class GaussNewtonSampler:
         r = b.clone(); p = r.clone(); rs = r @ r
         for _ in range(iters):
             Ap = matvec(p)
-            a = rs / (p @ Ap + 1e-20)
+            pAp = p @ Ap
+            if pAp <= 0:
+                break
+            a = rs / pAp
             x = x + a * p
             r = r - a * Ap
             rs_new = r @ r
@@ -146,21 +151,21 @@ class GaussNewtonSampler:
             return dx * torch.clamp(max_norm / (dx.norm() + 1e-12), max=1.0)  # no CPU sync
 
         def gn(xt, t, s2):
+            # reverse-mode graph for Jt (first-order backward of efficient attention is fine)
             with torch.enable_grad():
                 xg = xt.detach().requires_grad_(True)
                 y_pred = h(xg, t)
-                # backward graph, linear in u_dummy, built ONCE and reused for every J(v)
-                u_dummy = torch.zeros_like(y_pred, requires_grad=True)
-                (gx_dummy,) = torch.autograd.grad(y_pred, xg, grad_outputs=u_dummy, create_graph=True)
             y0 = y_pred.detach()
+            x_const = xt.detach()
 
             def Jt(u):
                 (gx,) = torch.autograd.grad(y_pred, xg, grad_outputs=u, retain_graph=True)
                 return gx.flatten()
 
             def J(v):
-                (jv,) = torch.autograd.grad(gx_dummy, u_dummy, grad_outputs=v.view_as(xg),
-                                            retain_graph=True)
+                # exact forward-mode JVP; MATH backend because fused SDPA kernels lack forward AD
+                with sdpa_kernel(SDPBackend.MATH):
+                    _, jv = jvp(lambda x: h(x, t), (x_const,), (v.view_as(x_const),))
                 return jv
 
             with torch.no_grad():
