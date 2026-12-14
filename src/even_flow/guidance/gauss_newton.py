@@ -1,7 +1,13 @@
 import torch
 import numpy as np
+from typing import List, Literal, Optional, Union, Sequence
+
+import torch.nn.functional as F
+
 from even_flow.guidance.problem import GuidanceProblem
-from typing import List, Literal, Optional, Union
+from even_flow.guidance.operator import as_operator
+from even_flow.guidance._common import initial_state, package_outputs, schedule_steps
+
 
 class GaussNewtonSampler:
     """
@@ -10,8 +16,8 @@ class GaussNewtonSampler:
     """
 
     def __init__(self, problem: GuidanceProblem, verbose=False):
-            self.p = problem
-            self.verbose = verbose
+        self.p = problem
+        self.verbose = verbose
 
     def cg_solve(self, matvec, b, iters=8, tol=1e-4):
         """
@@ -31,13 +37,11 @@ class GaussNewtonSampler:
             rs = rs_new
         return x
 
-    
-
-    def inference(self, 
+    def inference(self,
                   guidance_masked,
                   mask,
                   batch_size=1,
-                  mu_x = None,
+                  mu_x=None,
                   num_steps=50,
                   solve_method: Literal["cg", "inv"] = "cg",
                   sigma_obs: Union[float, torch.Tensor] = 0.05,
@@ -51,47 +55,83 @@ class GaussNewtonSampler:
                   A=None,
                   cg_iters: int = 8,
                   fd_eps: float = 1e-3,
-                  max_step_frac = None,
+                  max_step_frac=None,
                   unnorm_solve: bool = True,
-                  returns: List[str] = ["z", "x"]):
+                  returns: List[str] = ["z", "x"],
+                  strength: float = 1.0,
+                  background=None,
+                  generator: Optional[torch.Generator] = None,
+                  diagnostic_steps: Optional[Sequence[int]] = None,
+                  diag_obs: Optional[Sequence[int]] = None,
+                  diag_max_obs: int = 3,
+                  diag_space: Literal["normalized", "physical"] = "normalized",
+                  diag_pool: int = 1,):
         """
         Performs inference using the Gauss-Newton method.
-        """
 
-        B = batch_size  # batch size
-        latent_shape = (B, *self.p.latent_shape)  # latent shape for the batch
-        C = np.shape(mask)[1] # number of channels
-        g = torch.as_tensor(guidance_masked, device=self.p.device, dtype=torch.float32)[:, :C]
-        m = torch.as_tensor(mask, device=self.p.device, dtype=torch.float32)[:, :C] > 0.5
+        guidance_masked, mask: (B or 1, C, *S_obs) in observation space (NaN where unobserved in
+            guidance_masked). A batch-1 mask is shared by all `batch_size` members.
+        A: None, a callable / nn.Module, or an ObservationOperator mapping decoded data to observation
+            space. A bare callable receives the normalised decoder output. The mask channels must be the
+            first C outputs of A and its output shape must equal the mask shape.
+        sigma_obs, sigma_A: scalar, or one entry per observation of a single mask element
+            (see MaskResult.per_observation), in the units of A's output.
+        mu_x: initial normalised latent (x1 estimate), (*latent_shape), (1, *) or (B, *).
+        background: alternative to mu_x, normalised decoded data; needs problem.encode.
+        strength: starting noise level in (0, 1]. 1 = start from pure noise. <1 = warm start: the
+            background is re-noised to s ~= strength and only the last round(strength*num_steps) steps
+            run. Requires mu_x or background.
+        generator: torch.Generator for reproducible noise (must live on problem.device).
+        returns: any of "z" (denormalised latent), "x" (decoded data), "y" (A applied to decoded data,
+            in observation space, normalised-space input).
+        """
+        B = batch_size
+        dev = self.p.device
+        C = np.shape(mask)[1]  # number of observation channels
+        g = torch.as_tensor(guidance_masked, device=dev, dtype=torch.float32)[:, :C]
+        m = torch.as_tensor(mask, device=dev, dtype=torch.float32)[:, :C] > 0.5
+        if m.shape[0] not in (1, B):
+            raise ValueError(f"mask batch {m.shape[0]} incompatible with batch_size={B}")
+        shared_mask = m.shape[0] == 1 and B > 1
+        if shared_mask:   # same observations for every ensemble member
+            g, m = g.expand(B, *g.shape[1:]), m.expand(B, *m.shape[1:])
         obs_idx = m.flatten().nonzero(as_tuple=True)[0]
         n_obs = obs_idx.numel()
         assert n_obs > 0, "Mask selects no observations. Check channel count and mask shape."
         y_target = g.flatten()[obs_idx]
 
-        s_obs = torch.as_tensor(sigma_obs, device=self.p.device, dtype=torch.float32)
-        s_A = torch.as_tensor(sigma_A, device=self.p.device, dtype=torch.float32)
-        if s_obs.shape == torch.Size([]):
-            s_obs = s_obs.expand(n_obs)
-        if s_A.shape == torch.Size([]):
-            s_A = s_A.expand(n_obs)
+        reps = B if shared_mask else 1
 
-        var0 = (s_obs ** 2 + s_A ** 2).clamp(min=1e-8)
+        def per_obs(v, name):
+            v = torch.as_tensor(v, device=dev, dtype=torch.float32)
+            if v.ndim == 0:
+                return v.expand(n_obs)
+            if v.ndim == 1 and v.numel() == n_obs // reps:
+                return v.repeat(reps)
+            raise ValueError(f"{name} must be a scalar or have {n_obs // reps} entries "
+                             f"(one per observation), got {tuple(v.shape)}")
 
-        e_hat = torch.randn(latent_shape, device=self.p.device)
-        if mu_x is None:
-            mu_x = torch.randn(latent_shape, device=self.p.device)
-        mu_x = mu_x.detach()
+        var0 = (per_obs(sigma_obs, "sigma_obs") ** 2 + per_obs(sigma_A, "sigma_A") ** 2).clamp(min=1e-8)
+
+        mu_x, e_hat = initial_state(self.p, B, mu_x, background, strength, generator)
+
+        op = as_operator(A)
+        if op is not None:
+            op.prepare(self.p)
+
+        def predict(dec):
+            """Decoded data -> observation space, restricted to the mask's channels."""
+            y = op(dec, self.p) if op is not None else dec
+            y = y[:, :C]
+            if y.shape != m.shape:
+                raise ValueError(f"Observation-space prediction {tuple(y.shape)} != mask {tuple(m.shape)}. "
+                                 "The mask must live in the output space of A "
+                                 "(batch_size, T, H, W must all match).")
+            return y
 
         def h(x, t):
             x = self.p.x1(x, t)
-            dec = self.p.decode(x)
-            if A is not None:
-                dec = A(dec)
-            dec = dec[:, :C]
-            if dec.shape != m.shape:
-                raise ValueError(f"Decoded {tuple(dec.shape)} != mask {tuple(m.shape)} "
-                                "(batch_size, T, H, W must all match)")
-            return dec.flatten()[obs_idx]
+            return predict(self.p.decode(x)).flatten()[obs_idx]
 
         def compute_var(r, s2):
             var = var0 * (1 + kappa * s2.sqrt().pow(2) / (1 - s2.sqrt()).clamp_min(0.1))
@@ -160,9 +200,76 @@ class GaussNewtonSampler:
 
         step_fn = gn_inv if solve_method == "inv" else gn
 
-        # the actual iterative FLAIR/Gauss Newton loop
-        for i, step in enumerate(reversed(range(num_steps))):
-            s = torch.tensor([(step + 0.5) / num_steps], device=self.p.device, dtype=torch.float32)
+        # ---- diagnostics (decoded space) -------------------------------------------------
+        diagnostics = []
+        diag_steps = None
+        if diagnostic_steps is not None:
+            n_run = len(schedule_steps(num_steps, strength))
+            diag_steps = set()
+            for k_ in diagnostic_steps:
+                if not -n_run <= k_ < n_run:
+                    raise ValueError(f"diagnostic step {k_} out of range for {n_run} executed steps")
+                diag_steps.add(k_ % n_run)
+            if diag_obs is None:
+                diag_obs = np.unique(np.linspace(0, n_obs - 1, min(diag_max_obs, n_obs)).round().astype(int)).tolist()
+            if any(not 0 <= j < n_obs for j in diag_obs):
+                raise ValueError(f"diag_obs must be indices in [0, {n_obs})")
+            # (batch member, channel, *spatial) of each diagnosed observation
+            diag_pos = [tuple(int(v) for v in torch.unravel_index(obs_idx[j], m.shape)) for j in diag_obs]
+
+        def in_space(dec):
+            return self.p.denorm_data(dec) if diag_space == "physical" else dec
+
+        def pool(x):  # (..., H, W) -> avg-pooled by diag_pool over the last two dims
+            if diag_pool <= 1:
+                return x
+            lead = x.shape[:-2]
+            y = F.avg_pool2d(x.reshape(1, -1, *x.shape[-2:]), diag_pool, ceil_mode=True)
+            return y.reshape(*lead, *y.shape[-2:])
+
+        def diagnose(i, k, step, s, xt, t, dx, r):
+            with torch.enable_grad():
+                xg = xt.detach().requires_grad_(True)
+                dec0 = self.p.decode(self.p.x1(xg, t))
+                y = predict(dec0).flatten()[obs_idx]
+            dec0 = dec0.detach()
+
+            grad_norm, footprint = [], []
+            for j, pos in zip(diag_obs, diag_pos):
+                (g,) = torch.autograd.grad(y[j], xg, retain_graph=True)
+                gnorm = g.norm()
+                grad_norm.append(gnorm.item())
+                with torch.no_grad():
+                    delta = fd_eps * xg.detach().norm()
+                    dec_p = self.p.decode(self.p.x1(xg.detach() + delta * g / (gnorm + 1e-12), t))
+                    # decoded-field change per unit change of observation j, member b only
+                    resp = (in_space(dec_p) - in_space(dec0)) / (delta * gnorm + 1e-12)
+                    footprint.append(pool(resp[pos[0]].abs()))
+
+            with torch.no_grad():
+                dec1 = self.p.decode(self.p.x1(xt.detach() + dx, t))
+                ddec = in_space(dec1) - in_space(dec0)                      # (B, C, [T], H, W), signed
+                r_after = y_target - predict(dec1).flatten()[obs_idx]
+                rms = lambda a: a.pow(2).mean(dim=[0] + list(range(2, a.ndim))).sqrt()
+
+            return {
+                "iteration": (i, k), "step": step, "s": float(s), "space": diag_space,
+                "obs_index": list(diag_obs),
+                "obs_pos": diag_pos,                                  # (b, channel, [t], y, x)
+                "obs_grad_norm": torch.tensor(grad_norm),             # ||dy_j/dxt|| in latent space, (n_diag,)
+                "obs_footprint": torch.stack(footprint).cpu(),        # (n_diag, C, [T], H', W'), abs
+                "dx_decoded": pool(ddec).cpu(),                       # (B, C, [T], H', W'), signed
+                "dx_decoded_rms": rms(ddec).cpu(),                    # (C,), unpooled
+                "dx_latent_rms": rms(dx).cpu(),                       # (Cz,)
+                "resid_norm_before": r.norm().item(),
+                "resid_norm_after": r_after.norm().item(),
+            }
+
+        # ---- solve loop starts here
+
+        # the actual iterative FLAIR/Gauss Newton loop (the first iteration re-noises mu_x to level s)
+        for i, step in enumerate(schedule_steps(num_steps, strength)):
+            s = torch.tensor([(step + 0.5) / num_steps], device=dev, dtype=torch.float32)
             t = 1 - s
 
             xt = t * mu_x + s * e_hat
@@ -171,6 +278,8 @@ class GaussNewtonSampler:
 
             for k in range(n_it):
                 dx, r = step_fn(xt, t, s2)
+                if diag_steps is not None and i in diag_steps:
+                    diagnostics.append(diagnose(i, k, step, s, xt, t, dx, r))
                 xt = xt.detach() + dx
 
                 if self.verbose:
@@ -182,20 +291,12 @@ class GaussNewtonSampler:
                 x1_hat = self.p.x1(xt, t)
                 eps_hat = (xt - t * x1_hat) / s
                 if eta > 0:
-                    eps_hat = (1 - eta ** 2) ** 0.5 * eps_hat + eta * torch.randn_like(eps_hat)
+                    noise = torch.randn(eps_hat.shape, device=eps_hat.device, generator=generator)
+                    eps_hat = (1 - eta ** 2) ** 0.5 * eps_hat + eta * noise
                 mu_x = x1_hat
                 e_hat = eps_hat
 
-        # final denormalization and decoding
-        return_dict = {}
-        z = self.p.denorm_latent(mu_x) # returned as the denormalized latent
-        if "z" in returns:
-            return_dict["z"] = z
-        if "x" in returns:
-            with torch.no_grad():
-                x_decoded = self.p.decode(mu_x)
-                if unnorm_solve:
-                    x_decoded = self.p.denorm_data(x_decoded)
-            return_dict["x"] = x_decoded
-
-        return return_dict
+        out = package_outputs(self.p, mu_x, returns, unnorm_solve, observe=predict)
+        if diag_steps is not None:
+            out["diagnostics"] = diagnostics
+        return out

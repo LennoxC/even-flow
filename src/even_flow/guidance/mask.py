@@ -19,6 +19,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
+from even_flow.guidance.operator import ObservationOperator
 
 import numpy as np
 import torch
@@ -101,6 +102,21 @@ class MaskResult:
             g = torch.as_tensor(g, dtype=torch.float32, device=device)
             m = torch.as_tensor(m, dtype=torch.float32, device=device)
         return {"guidance_masked": g, "mask": m}
+
+    def as_legacy_tuple(self):
+        """(guidance, guidance_masked, mask, guidance_temporal, mask_temporal)."""
+        return (self.guidance, self.guidance_masked, self.mask,
+                self.guidance_temporal, self.mask_temporal)
+
+    def per_observation(self, values) -> np.ndarray:
+        """One value per mask channel -> one per scalar observation, in the order the samplers use.
+        E.g. sigma_obs=res.per_observation([0.5, 1.0]) for mixed-unit observation channels."""
+        m = self.mask if self.is_batched else self.mask[None]
+        v = np.asarray(values, dtype=np.float32)
+        if v.shape != (m.shape[1],):
+            raise ValueError(f"Expected {m.shape[1]} values (one per mask channel), got {v.shape}")
+        full = np.broadcast_to(v.reshape(1, -1, *([1] * self.spatial_ndim)), m.shape)
+        return full[m > 0.5]
 
 
 # --------------------------------------------------------------------------- #
@@ -256,6 +272,12 @@ class Observation:
     values: Sequence = field(default_factory=list)
     t: Union[None, int, Sequence[int]] = None
 
+    @classmethod
+    def from_tuple(cls, ob) -> "Observation":
+        """Legacy form: (pos, temp_C, u, v[, mag])."""
+        pos, *values = ob
+        return cls(tuple(pos), list(values))
+
 
 class ManualMask:
     """Builds guidance from explicit station observations.
@@ -269,10 +291,24 @@ class ManualMask:
     """
 
     def __init__(self, observations: Sequence,
-                 channel_names: Sequence[str], 
+                 channel_names: Optional[Sequence[str]] = None,
                  norm_params: Optional[Dict[str, Dict[str, float]]] = None,
-                 shape: Tuple[int, int] = (1024, 1024),
-                 n_channels: int = 3, temperature_in_celsius: bool = True):
+                 shape: Tuple[int, ...] = (1024, 1024),
+                 n_channels: Optional[int] = None,
+                 temperature_in_celsius: Optional[bool] = None,
+                 operator: Optional[ObservationOperator] = None):
+        """With `operator`, the mask lives in the operator's output space: channel_names / n_channels
+        default to the operator's, values are given in the operator's output units, and the
+        Celsius->Kelvin conversion is off. Without it: n_channels=3, temperature_in_celsius=True."""
+        if channel_names is None and operator is not None:
+            channel_names = operator.channel_names
+        if channel_names is None:
+            raise ValueError("channel_names is required (or pass an operator that defines channel_names)")
+        if n_channels is None:
+            n_channels = len(channel_names) if operator is not None else 3
+        if temperature_in_celsius is None:
+            temperature_in_celsius = operator is None
+        self.operator = operator
         self.observations: List[List[Observation]] = [self._as_station_list(o) for o in observations]
         self.norm_params, self.channel_names = norm_params, tuple(channel_names)
         self.shape, self.n_channels, self.celsius = tuple(shape), n_channels, temperature_in_celsius
