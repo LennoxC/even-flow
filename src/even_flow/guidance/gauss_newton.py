@@ -74,14 +74,7 @@ class GaussNewtonSampler:
                   diag_space: Literal["normalized", "physical"] = "normalized",
                   diag_pool: int = 1,
                   diagnostics_sink: Optional[Union[DiagnosticsStore, str, Path]] = None,
-                  diag_empty_cache: bool = True,
-                  
-                  # params for exact steps at the end of the solve (for fields like rainfall)
-                  exact_steps: bool = False,
-                  n_exact_steps: int = 5,
-                  max_retries: int = 4,
-                  retry_eta: float = 0.3,
-                  exact_tol: float = 0.0,):
+                  diag_empty_cache: bool = True,):
         """
         Performs inference using the Gauss-Newton method.
 
@@ -111,15 +104,6 @@ class GaussNewtonSampler:
                                to close, and returned as out["diagnostics"].
         diag_empty_cache: call torch.cuda.empty_cache() after each diagnostic record to return the
             temporary decoded fields to the driver (small sync cost, only on diagnosed iterations).
-        exact_steps: if True, in the last `n_exact_steps` executed steps a step is only committed if it
-            lowers the whitened residual (RMS of r/sigma) of the decoded estimate. Otherwise the step is
-            retried with part of the noise estimate resampled (up to `max_retries` times). If no attempt
-            improves, the state is held and the next (lower-noise) step starts from it.
-        retry_eta: fraction of e_hat replaced by fresh noise on a retry: e_try = sqrt(1-eta^2) e_hat + eta*eps.
-        exact_tol: a candidate with whitened residual below this is accepted even if it isn't an
-            improvement (stops hunting once "close enough"). 0 disables.
-        Diagnostics are only recorded on the first attempt of a step. A per-step log is returned in
-        out["exact_log"] when exact_steps is True.
         """
         B = batch_size
         dev = self.p.device
@@ -335,95 +319,49 @@ class GaussNewtonSampler:
                     "obs_after": y_after.cpu(),
                     "obs_all_pos": obs_all_pos,
                 }
-
+            
             del ref, dec1, ddec, r_after, xg
             if diag_empty_cache and xt.is_cuda:
                 torch.cuda.empty_cache()
             return rec
 
-        # ---- exact-step helpers ----------------------------------------------------------
-        n_run = len(schedule_steps(num_steps, strength))
-        exact_from = max(n_run - n_exact_steps, 0) if exact_steps else n_run + 1
-        exact_log = []
-
-        def whitened_rms(r):
-            return (r / var0.sqrt()).pow(2).mean().sqrt()
-
-        def current_resid(x1):
-            """Whitened residual of an x1 estimate (already a clean latent, so no p.x1 call)."""
-            with torch.no_grad():
-                r_ = y_target - predict(self.p.decode(x1)).flatten()[obs_idx]
-                return whitened_rms(r_).item()
-
-        def advance(mu, e, i, step, s, t, s2, n_it, record):
-            """One renoise + GN iterations + re-estimate. Returns (x1_hat, eps_hat)."""
-            xt = t * mu + s * e
-            for k in range(n_it):
-                dx, r = step_fn(xt, t, s2)
-                if record and diag_steps is not None and i in diag_steps:
-                    rec = diagnose(i, k, step, s, xt, t, dx, r)
-                    if sink is not None:
-                        sink.append(rec)
-                    else:
-                        diagnostics.append(rec)
-                    del rec
-                xt = xt.detach() + dx
-
-                if self.verbose:
-                    print(f"Step {i}.{k} s={s.item():.3f}  raw|r|={r.norm().item():.4f}  "
-                          f"whitened rms={whitened_rms(r).item():.3f}  "
-                          f"|dx|/|xt|={(dx.norm() / xt.norm()).item():.4f}")
-
-            with torch.no_grad():
-                x1_hat = self.p.x1(xt, t)
-                eps_hat = (xt - t * x1_hat) / s
-                if eta > 0:
-                    noise = torch.randn(eps_hat.shape, device=eps_hat.device, generator=generator)
-                    eps_hat = (1 - eta ** 2) ** 0.5 * eps_hat + eta * noise
-            return x1_hat, eps_hat
-
         # ---- solve loop starts here ------------------------------------------------------
         try:
-            ref_resid = None   # whitened residual of the last committed estimate (exact phase only)
+            # the actual iterative FLAIR/Gauss Newton loop (the first iteration re-noises mu_x to level s)
             for i, step in enumerate(schedule_steps(num_steps, strength)):
                 s = torch.tensor([(step + 0.5) / num_steps], device=dev, dtype=torch.float32)
                 t = 1 - s
+
+                xt = t * mu_x + s * e_hat
                 s2 = prior_scale * s.pow(2)
                 n_it = final_gn_iters if step == 0 else gn_iters
 
-                if i < exact_from:
-                    mu_x, e_hat = advance(mu_x, e_hat, i, step, s, t, s2, n_it, record=True)
-                    continue
+                for k in range(n_it):
+                    dx, r = step_fn(xt, t, s2)
+                    if diag_steps is not None and i in diag_steps:
+                        rec = diagnose(i, k, step, s, xt, t, dx, r)
+                        if sink is not None:
+                            sink.append(rec)        # host copy is already made; disk write is async
+                        else:
+                            diagnostics.append(rec)
+                        del rec
+                    xt = xt.detach() + dx
 
-                # ---- exact phase: commit only if the residual improves ----
-                if ref_resid is None:
-                    ref_resid = current_resid(mu_x)
-                accepted, r_new = False, float("inf")
-                for attempt in range(max_retries + 1):
-                    if attempt == 0:
-                        e_try = e_hat
-                    else:
-                        noise = torch.randn(e_hat.shape, device=e_hat.device,
-                                            dtype=e_hat.dtype, generator=generator)
-                        e_try = (1 - retry_eta ** 2) ** 0.5 * e_hat + retry_eta * noise
-                    mu_new, e_new = advance(mu_x, e_try, i, step, s, t, s2, n_it, record=(attempt == 0))
-                    r_new = current_resid(mu_new)
                     if self.verbose:
-                        print(f"  exact step {i} attempt {attempt}: resid {ref_resid:.4f} -> {r_new:.4f}")
-                    if r_new < ref_resid or r_new < exact_tol:
-                        accepted = True
-                        break
+                        print(f"Step {i}.{k} s={s.item():.3f}  raw|r|={r.norm().item():.4f}  "
+                              f"whitened rms={(r / var0.sqrt()).pow(2).mean().sqrt().item():.3f}  "
+                              f"|dx|/|xt|={(dx.norm() / xt.norm()).item():.4f}")
 
-                exact_log.append({"i": i, "step": step, "attempts": attempt + 1, "accepted": accepted,
-                                  "resid_before": ref_resid, "resid_after": r_new if accepted else ref_resid})
-                if accepted:
-                    mu_x, e_hat = mu_new, e_new
-                    ref_resid = r_new
-                # else: hold (mu_x, e_hat unchanged); the next step re-noises from here
+                with torch.no_grad():
+                    x1_hat = self.p.x1(xt, t)
+                    eps_hat = (xt - t * x1_hat) / s
+                    if eta > 0:
+                        noise = torch.randn(eps_hat.shape, device=eps_hat.device, generator=generator)
+                        eps_hat = (1 - eta ** 2) ** 0.5 * eps_hat + eta * noise
+                    mu_x = x1_hat
+                    e_hat = eps_hat
 
             out = package_outputs(self.p, mu_x, returns, unnorm_solve, observe=predict)
-            if exact_steps:
-                out["exact_log"] = exact_log
 
             if diag_steps is not None:
                 if sink is not None:
