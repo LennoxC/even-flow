@@ -1,4 +1,3 @@
-# even_flow/guidance/problem.py  (library)
 from typing import Protocol
 import torch
 
@@ -13,5 +12,12 @@ class GuidanceProblem(Protocol):
         """Normalised latent -> decoded data (still normalised)."""
 
     def denorm_latent(self, z: torch.Tensor) -> torch.Tensor: ...
-    
+
     def denorm_data(self, x: torch.Tensor) -> torch.Tensor: ...
+
+
+class EncodableProblem(GuidanceProblem, Protocol):
+    """Optional extra, needed only for `background=` warm starts from decoded data."""
+
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalised data (B, C, [T], H, W) -> normalised latent (B, *latent_shape)."""

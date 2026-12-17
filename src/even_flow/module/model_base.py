@@ -1,3 +1,4 @@
+from even_flow.module.util.shuffle import FrameWise
 import torch
 from abc import ABC, abstractmethod
 from even_flow.config import ResNetLayerConfig
@@ -6,10 +7,8 @@ from even_flow.module.activation.ActivationLayer import ActivationLayer
 from even_flow.module.activation.ChannelwiseActivation import ChannelwiseActivation
 from even_flow.module.conv.ResNetLayer import ResNetLayer
 from even_flow.module.patch_attention.PatchAttentionBlock import PatchAttentionLayer
-from even_flow.module.util import Reshape3D
-from even_flow.config import UpsampleConvLayerConfig
-from even_flow.config import DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig
-from even_flow.config import DiTLayerConfig
+from even_flow.module.util import Reshape3D, SpaceToDepth, DepthToSpace, FixedBlur
+from even_flow.config import UpsampleConvLayerConfig, DownsampleConvLayerConfig, ConvLayerConfig, UpsampleConvLayerConfig, ActivationLayerConfig, ChannelwiseActivationLayerConfig, PatchAttentionLayerConfig, Reshape3DConfig, SpaceToDepthConfig, DepthToSpaceConfig, DiTLayerConfig, FrameWiseConfig, FixedBlurConfig
 from even_flow.module.dit.DiTLayer import DiTLayer
 from dataclasses import replace
 
@@ -36,6 +35,9 @@ class ModelBase(torch.nn.Module):
 
         if isinstance(layer_config, ChannelwiseActivationLayerConfig):
             return ChannelwiseActivation(activations=layer_config.activations, dim=layer_config.dim)
+
+        if isinstance(layer_config, FixedBlurConfig):
+            return FixedBlur()
 
         if isinstance(layer_config, DiTLayerConfig):
             cond_dim = None
@@ -107,7 +109,7 @@ class ModelBase(torch.nn.Module):
                 **{k: v for k, v in layer_config.__dict__.items()
                 if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'sampling',
                                 'sample_factor', 'upsample_method', 'downsample_method', 'activation',
-                                'emit_skip', 'receives_skip', 'time_conditioned', 'cond_dim', 'pad_mode']}
+                                'emit_skip', 'receives_skip', 'time_conditioned', 'cond_dim', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, UpsampleConvLayerConfig):
@@ -121,7 +123,7 @@ class ModelBase(torch.nn.Module):
                 pad_mode=layer_config.pad_mode,
                 upsample_method=layer_config.upsample_method if hasattr(layer_config, 'upsample_method') else "nearest",
                 sample_factor=layer_config.sample_factor if hasattr(layer_config, 'sample_factor') else 2,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'upsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode']}
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'upsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, DownsampleConvLayerConfig):
@@ -135,11 +137,12 @@ class ModelBase(torch.nn.Module):
                 pad_mode=layer_config.pad_mode,
                 downsample_method=layer_config.downsample_method if hasattr(layer_config, 'downsample_method') else "strided",
                 sample_factor=layer_config.sample_factor if hasattr(layer_config, 'sample_factor') else 2,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'downsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode']}
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'downsample_method', 'sample_factor', 'emit_skip', 'receives_skip', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, ConvLayerConfig):
             return ConvLayer(
+                icnr_factor=layer_config.icnr_factor if hasattr(layer_config, 'icnr_factor') else None,
                 dim=layer_config.dim,
                 in_channels=layer_config.in_channels,
                 out_channels=layer_config.out_channels,
@@ -147,7 +150,7 @@ class ModelBase(torch.nn.Module):
                 norm=norm,
                 separable=layer_config.separable if hasattr(layer_config, 'separable') else False,
                 pad_mode=layer_config.pad_mode,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'emit_skip', 'receives_skip', 'pad_mode']}
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'in_channels', 'out_channels', 'kernel_size', 'norm', 'separable', 'emit_skip', 'receives_skip', 'pad_mode', 'icnr_factor']}
             )
 
         if isinstance(layer_config, PatchAttentionLayerConfig):
@@ -158,7 +161,9 @@ class ModelBase(torch.nn.Module):
                 patch_size=layer_config.patch_size if hasattr(layer_config, 'patch_size') else 1,
                 norm=layer_config.norm if hasattr(layer_config, 'norm') else "group",
                 dropout=layer_config.dropout if hasattr(layer_config, 'dropout') else 0.0,
-                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'channels', 'num_heads', 'patch_size', 'norm', 'dropout', 'emit_skip', 'receives_skip']}
+                unpatch_mode=layer_config.unpatch_mode if hasattr(layer_config, 'unpatch_mode') else "transpose",
+                unpatch_depthwise=layer_config.unpatch_depthwise if hasattr(layer_config, 'unpatch_depthwise') else False,
+                **{k: v for k, v in layer_config.__dict__.items() if k not in ['dim', 'channels', 'num_heads', 'patch_size', 'norm', 'dropout', 'emit_skip', 'receives_skip', 'unpatch_mode', 'unpatch_depthwise']}
             )
 
         if isinstance(layer_config, Reshape3DConfig):
@@ -169,8 +174,23 @@ class ModelBase(torch.nn.Module):
             else:
                 raise ValueError("Reshape3DConfig requires n_timesteps to be specified either in the layer config or in the model config.")
 
+        if isinstance(layer_config, SpaceToDepthConfig):
+            return SpaceToDepth(factor=layer_config.factor)
+
+        if isinstance(layer_config, DepthToSpaceConfig):
+            return DepthToSpace(factor=layer_config.factor)
+
+        if isinstance(layer_config, FrameWiseConfig):
+            inner_layer = self._build_layer(layer_config.layer)
+            if getattr(layer_config, "takes_time_emb", False):
+                return FrameWise(inner_layer, takes_time_emb=True)
+            else:
+                return FrameWise(inner_layer)
+
         raise ValueError(f"Unknown layer config type: {layer_config}")
         return None
+    
+    
 
 class UModelBase(ModelBase):
     """

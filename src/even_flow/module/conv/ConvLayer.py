@@ -10,6 +10,26 @@ def _to_tuple(v, dim):
         return tuple(int(x) for x in v)
     return (int(v),) * dim
 
+def icnr_(weight, factor, init=torch.nn.init.kaiming_normal_):
+    """
+    ICNR init (Aitken et al. 2017) for a conv feeding DepthToSpace(factor).
+
+    DepthToSpace (pixel_shuffle) reads output channels as (C, f, f): the f*f
+    channels belonging to one final channel are contiguous. We initialize a
+    kernel for C = out // f^2 channels and repeat each one f^2 times, so all
+    f^2 sub-pixel positions start with identical filters. After the shuffle
+    this is equivalent to a nearest-neighbour upsample of a normally-initialized
+    conv, which removes the checkerboard artifacts at the start of training.
+    """
+    r2 = factor ** 2
+    out_ch = weight.shape[0]
+    if out_ch % r2 != 0:
+        raise ValueError(f"out_channels={out_ch} must be divisible by factor**2={r2}")
+    sub = weight.new_empty(out_ch // r2, *weight.shape[1:])
+    init(sub)
+    with torch.no_grad():
+        weight.copy_(sub.repeat_interleave(r2, dim=0))
+    return weight
 
 class ConvBase(torch.nn.Module):
     """
@@ -44,9 +64,19 @@ class ConvBase(torch.nn.Module):
             total = max(ki - si, 0)
             left = total // 2
             pads.append((left, total - left))
-        self.padding = tuple(p[0] for p in pads)  # used by the transposed path
-        # F.pad wants the LAST axis first: (W_l, W_r, H_l, H_r, D_l, D_r)
+
         self.pad_tuple = tuple(x for p in reversed(pads) for x in p)
+
+        def _to_tuple_str(v, dim):
+            """str -> (v,)*dim; sequence -> tuple, validated against dim."""
+            if isinstance(v, (tuple, list)):
+                if len(v) != dim:
+                    raise ValueError(f"Expected {dim} values, got {tuple(v)}")
+                return tuple(str(x) for x in v)
+            return (str(v),) * dim
+
+        self.pads = tuple(pads)                                   # [(l, r), ...] per axis, in axis order
+        self.pad_modes = _to_tuple_str(pad_mode, dim)             # broadcast a str to every axis
 
         Conv = getattr(torch.nn, f"Conv{dim}d")
         if separable:
@@ -60,6 +90,8 @@ class ConvBase(torch.nn.Module):
 
         self.norm = self._norm(norm, out_channels, dim)
 
+    
+
     def forward(self, x):
         x = self.preprocess(x)
         x = self.pad(x)
@@ -69,8 +101,12 @@ class ConvBase(torch.nn.Module):
         return self.postprocess(x)
 
     def pad(self, x):
-        if any(self.pad_tuple):
-            x = F.pad(x, self.pad_tuple, mode=self.pad_mode)
+        for axis, ((l, r), mode) in enumerate(zip(self.pads, self.pad_modes)):
+            if l or r:
+                p = [0] * (2 * self.dim)
+                p[2 * (self.dim - 1 - axis)] = l              # F.pad wants the last axis first
+                p[2 * (self.dim - 1 - axis) + 1] = r
+                x = F.pad(x, p, mode=mode)
         return x
 
     def preprocess(self, x):
@@ -98,13 +134,30 @@ class ConvLayer(ConvBase):
     """
     A basic convolutional layer (1d, 2d, 3d) with a skip connection.
     If the channel count changes, a 1x1 convolution matches channels for the skip.
+    If icnr_factor is set, the layer is ICNR-initialized for a following
+    DepthToSpace(icnr_factor) (out_channels must be divisible by icnr_factor**2).
     """
-    def __init__(self, **kwargs):
+    def __init__(self, icnr_factor=None, **kwargs):
         super().__init__(**kwargs)
         if self.in_channels != self.out_channels and not self.no_skip:
             self.skip_conv = getattr(torch.nn, f"Conv{self.dim}d")(self.in_channels, self.out_channels, kernel_size=1)
         else:
             self.skip_conv = None
+
+        self.icnr_factor = icnr_factor
+        if icnr_factor is not None:
+            self.reset_icnr(icnr_factor)
+
+    def reset_icnr(self, factor=None, init=torch.nn.init.kaiming_normal_):
+        factor = factor if factor is not None else self.icnr_factor
+        # For separable convs, the depthwise conv can't mix channels, so the
+        # channel-expanding pointwise conv (the last one) is what gets ICNR.
+        main = self.conv[-1] if self.separable else self.conv
+        targets = [main] + ([self.skip_conv] if self.skip_conv is not None else [])
+        for m in targets:
+            icnr_(m.weight, factor, init)
+            if m.bias is not None:
+                torch.nn.init.zeros_(m.bias)
 
     def forward(self, x):
         skip_x = x
@@ -187,3 +240,4 @@ class DownsampleConvLayer(ConvBase):
             x = self.downsample(x)
         # strided: downsampling already done by the conv
         return x
+

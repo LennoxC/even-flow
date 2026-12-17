@@ -20,3 +20,5 @@ class PatchAttentionLayerConfig:
     patch_size: int = 1 # size of the patches for attention
     norm: str = "group" # normalization method
     dropout: float = 0.0 # dropout rate
+    unpatch_mode: str = "transpose"
+    unpatch_depthwise: bool = False

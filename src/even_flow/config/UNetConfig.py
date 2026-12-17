@@ -2,9 +2,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from even_flow.config import TimeEncoderConfig
+from even_flow.config.ConfigBase import ModelBaseConfig
 
 @dataclass(kw_only=True)
-class UNetConfig:
+class UNetConfig(ModelBaseConfig):
     """
     Configuration for a UNet model. This class defines the architecture of the UNet, including the encoder and decoder layers, as well as other parameters such as input/output dimensions and normalization methods.
 
@@ -27,6 +28,8 @@ class UNetConfig:
 
     norm: str = "group"
     activation: str = "GELU" # activation function
+    use_checkpoint: bool = False
+    checkpoint_group_size: int = 4
 
     static_channels: int = 0
 

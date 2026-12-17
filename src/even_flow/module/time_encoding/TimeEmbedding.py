@@ -29,4 +29,9 @@ class TimeInjection(torch.nn.Module):
         self.proj = torch.nn.Sequential(torch.nn.SiLU(), torch.nn.Linear(emb_dim, channels))
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor):
-        return x + self.proj(t_emb)[:, :, None, None]
+        # return x + self.proj(t_emb)[:, :, None, None]
+
+        if x.dim() == 4:
+            return x + self.proj(t_emb)[:, :, None, None]
+        elif x.dim() == 5:
+            return x + self.proj(t_emb)[:, :, None, None, None]
