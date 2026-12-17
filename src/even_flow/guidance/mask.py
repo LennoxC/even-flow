@@ -54,6 +54,10 @@ class MaskResult:
         m = self.mask if self.is_batched else self.mask[None]
         return [int(x) for x in m.reshape(m.shape[0], -1).sum(1)]
 
+    @property
+    def n_frames(self) -> Optional[int]:
+        return self.mask.shape[-3] if self.spatial_ndim == 3 else None
+
     @classmethod
     def stack(cls, results: Sequence["MaskResult"]) -> "MaskResult":
         if len({r.n_guidance_channels for r in results}) != 1:
@@ -93,6 +97,21 @@ class MaskResult:
         return cls(guidance=guidance[ch], guidance_masked=guidance_masked, mask=mask_f[ch],
                    guidance_temporal=guidance.copy(), mask_temporal=mask_f.copy(),
                    n_guidance_channels=n, spatial_ndim=spatial_ndim)
+
+    @classmethod
+    def concat_time(cls, results: Sequence["MaskResult"]) -> "MaskResult":
+        """Join consecutive (B,)C,T,H,W chunks, given in time order, into one long trajectory."""
+        if any(r.spatial_ndim != 3 for r in results):
+            raise ValueError("concat_time needs (T, H, W) results")
+        if len({(r.is_batched, r.n_guidance_channels) for r in results}) != 1:
+            raise ValueError("Results must agree on batching and n_guidance_channels")
+
+        def cat(name):
+            return np.concatenate([getattr(r, name) for r in results], axis=-3)
+
+        return cls(guidance=cat("guidance"), guidance_masked=cat("guidance_masked"), mask=cat("mask"),
+                    guidance_temporal=cat("guidance_temporal"), mask_temporal=cat("mask_temporal"),
+                    n_guidance_channels=results[0].n_guidance_channels, spatial_ndim=3)
 
     def inference_kwargs(self, device=None):
         g, m = self.guidance_masked, self.mask

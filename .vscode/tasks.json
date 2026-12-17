@@ -27,6 +27,11 @@
             "label": "run layer tests",
             "type": "shell",
             "command": "pixi run --environment test pytest -m layer ./src/even_flow/tests"
+        },
+        {
+            "label": "run guidance tests",
+            "type": "shell",
+            "command": "pixi run --environment test pytest -m guidance ./src/even_flow/tests"
         }
     ]
 }
