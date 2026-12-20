@@ -89,6 +89,7 @@ class GaussNewtonDiagnosticSolver(GaussNewtonSolver):
 
     def _record(self, obs, i, k, step, s, xt, t, dx, r):
         """Keeps at most ~2 decoded fields on the GPU; large results are pooled and moved to host."""
+        n = obs.n
         with torch.enable_grad():
             xg = xt.detach().requires_grad_(True)
             dec0 = self.p.decode(self.p.x1(xg, t))
@@ -118,7 +119,8 @@ class GaussNewtonDiagnosticSolver(GaussNewtonSolver):
             return a.pow(2).mean(dim=[0] + list(range(2, a.ndim))).sqrt()
 
         with torch.no_grad():
-            dec1 = self.p.decode(self.p.x1(xt.detach() + dx, t))
+            z1 = self.p.x1(xt.detach() + dx, t)
+            dec1 = self.p.decode(z1)
             ddec = self._in_space(dec1) - ref
             y_after = self._predict(dec1, obs).flatten()[obs.idx]
             rec = {
@@ -130,15 +132,19 @@ class GaussNewtonDiagnosticSolver(GaussNewtonSolver):
                 "dx_decoded": self._pool(ddec).cpu(),                # (B, C, [T], H', W')
                 "dx_decoded_rms": rms(ddec).cpu(),
                 "dx_latent_rms": rms(dx).cpu(),
-                "resid_norm_before": r.norm().item(),
-                "resid_norm_after": (obs.y - y_after).norm().item(),
-                "obs_target": obs.y.cpu(),
+                "resid_norm_before": r[:n].norm().item(),
+                "resid_norm_after": (obs.y[:n] - y_after).norm().item(),
+                "obs_target": obs.y[:n].cpu(),
                 "obs_before": y_before,
                 "obs_after": y_after.cpu(),
                 "obs_all_pos": self._all_pos,
             }
+            if obs.n_bg:
+                # background misfit in whitened (sigma) units, before and after this GN step
+                rec["bg_resid_rms_before"] = (r[n:] / obs.var[n:].sqrt()).pow(2).mean().sqrt().item()
+                rec["bg_resid_rms_after"] = ((obs.y[n:] - z1.flatten()) / obs.var[n:].sqrt()).pow(2).mean().sqrt().item()
 
-        del ref, dec1, ddec, xg
+        del ref, dec1, ddec, xg, z1
         if self.diag.empty_cache and xt.is_cuda:
             torch.cuda.empty_cache()
         return rec

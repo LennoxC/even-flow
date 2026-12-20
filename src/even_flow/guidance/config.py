@@ -40,6 +40,7 @@ class DataConfig:
     sigma_obs: Union[float, torch.Tensor] = 0.05
     sigma_A: Union[float, torch.Tensor] = 0.0
     trajectory_frames: Optional[int] = None
+    sigma_bg: Optional[Union[float, torch.Tensor]] = None
 
 
 @dataclass

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import torch
@@ -15,16 +15,25 @@ from even_flow.guidance.config import DataConfig, GaussNewtonConfig, OutputConfi
 
 @dataclass
 class Observations:
-    idx: torch.Tensor          # flat indices into the (B, C, ...) observation grid
-    y: torch.Tensor            # (n_obs,) observed values
-    var: torch.Tensor          # (n_obs,) sigma_obs^2 + sigma_A^2
-    member: torch.Tensor       # (n_obs,) batch member of each observation
+    idx: torch.Tensor
+    y: torch.Tensor            # (n_data + n_bg,)  real obs first, then background targets
+    var: torch.Tensor          # same length
+    member: torch.Tensor       # same length
     mask_shape: torch.Size
     batch_size: int
+    n_bg: int = 0              # trailing background pseudo-observations
 
     @property
-    def n(self) -> int:
+    def n(self) -> int:              # real observations only (original meaning)
         return self.idx.numel()
+
+    @property
+    def n_data(self) -> int:         # alias, kept for the _noise_var slicing
+        return self.idx.numel()
+
+    @property
+    def n_rows(self) -> int:         # data + background rows in J
+        return self.y.numel()
 
 
 class GaussNewtonSolver:
@@ -57,7 +66,9 @@ class GaussNewtonSolver:
         if self.op is not None:
             self.op.prepare(self.p)
         obs = self._prepare_observations(guidance_masked, mask, batch_size)
+        have_bg = mu_x is not None or background is not None
         mu_x, e_hat = initial_state(self.p, batch_size, mu_x, background, self.cfg.strength, generator)
+        obs = self._add_background(obs, mu_x, have_bg)
 
         try:
             self._on_start(obs)
@@ -165,11 +176,13 @@ class GaussNewtonSolver:
         return y
 
     def _h(self, xt, t, obs):
-        return self._predict(self.p.decode(self.p.x1(xt, t)), obs).flatten()[obs.idx]
+        z = self.p.x1(xt, t)
+        y = self._predict(self.p.decode(z), obs).flatten()[obs.idx]
+        return torch.cat([y, z.flatten()]) if obs.n_bg else y
 
     def _jacobian(self, obs, xt, t):
         """Returns (h(xt), G) with G = dh/dx of shape (n_obs, D)."""
-        n, chunk = obs.n, self.cfg.jacobian_chunk
+        n, chunk = obs.n_rows, self.cfg.jacobian_chunk     # was obs.n
         with torch.enable_grad():
             xg = xt.detach().requires_grad_(True)
             y = self._h(xg, t, obs)
@@ -186,7 +199,9 @@ class GaussNewtonSolver:
         var = obs.var * (1 + self.cfg.kappa * s2 / (1 - s2.sqrt()).clamp_min(0.1))
         nu = self.cfg.robust_nu
         if nu is not None:
-            var = var * (nu + r ** 2 / var) / (nu + 1)
+            n = obs.n_data
+            v = var[:n]
+            var = torch.cat([v * (nu + r[:n] ** 2 / v) / (nu + 1), var[n:]])
         return var
 
     def _cg(self, matvec, b, obs):
@@ -259,3 +274,19 @@ class GaussNewtonSolver:
                + per_obs(self.data.sigma_A, "sigma_A") ** 2).clamp(min=1e-8)
         return Observations(idx=idx, y=g.flatten()[idx], var=var, member=idx // (m.numel() // B),
                             mask_shape=m.shape, batch_size=B)
+
+    def _add_background(self, obs: Observations, mu_x, have_bg: bool) -> Observations:
+        sig = self.data.sigma_bg
+        if sig is None:
+            return obs
+        if not have_bg:
+            raise ValueError("sigma_bg is set but no mu_x / background was given to anchor to.")
+        sig = torch.as_tensor(sig, device=mu_x.device, dtype=torch.float32)
+        var = (torch.broadcast_to(sig, mu_x.shape) ** 2).clamp(min=1e-8).flatten()
+        D = mu_x[0].numel()
+        member = torch.arange(obs.batch_size, device=mu_x.device).repeat_interleave(D)
+        return replace(obs,
+                       y=torch.cat([obs.y, mu_x.detach().float().flatten().clone()]),
+                       var=torch.cat([obs.var, var]),
+                       member=torch.cat([obs.member, member]),
+                       n_bg=var.numel())
