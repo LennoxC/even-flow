@@ -84,15 +84,20 @@ class WindowConfig:
     blend:  "center"     -> each frame comes from the window where it is most central (SDA).
             "triangular" -> centre-weighted average of all covering windows.
             "uniform"    -> plain average of all covering windows.
-    model_batch_size: windows per model call. None = all at once.
+    model_batch_size: windows per model call (per GPU). None = all at once.
     checkpoint:       checkpoint each window call on the reverse-mode pass (saves memory,
                       costs compute). Intended for solve_method="cg".
+    multi_gpu:        use all visible CUDA GPUs when available.
+    devices:          optional subset of CUDA devices (e.g. [0, 1] or ["cuda:0", "cuda:2"]);
+                      None = all visible GPUs. The problem's own device is always included first.
     """
     mode: Literal["auto", "independent", "trajectory"] = "auto"
     stride: int = 1
     blend: Literal["center", "triangular", "uniform"] = "center"
     model_batch_size: Optional[int] = 4
     checkpoint: bool = False
+    multi_gpu: bool = True
+    devices: Optional[Sequence[Union[str, int, torch.device]]] = None
 
     def __post_init__(self):
         if self.mode not in ("auto", "independent", "trajectory"):
@@ -103,6 +108,8 @@ class WindowConfig:
             raise ValueError("stride must be >= 1")
         if self.model_batch_size is not None and self.model_batch_size < 1:
             raise ValueError("model_batch_size must be >= 1 or None")
+        if self.devices is not None and len(self.devices) == 0:
+            raise ValueError("devices cannot be empty; pass None for auto or multi_gpu=False")
 
 
 @dataclass
